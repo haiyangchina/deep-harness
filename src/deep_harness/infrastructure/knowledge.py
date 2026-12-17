@@ -8,39 +8,32 @@ from sqlalchemy import insert, select, update
 
 from deep_harness.domain.identity import fingerprint
 from deep_harness.domain.models import DomainError
+from deep_harness.domain.skills import parse_skill_document
 from deep_harness.infrastructure import schema as s
 from deep_harness.server_config import number
 
 SKILL_NAME = re.compile(r"^[a-z][a-z0-9-]*$")
 
 
+def parse_standard_skill(document: str):
+    """Parse an agentskills.io-style SKILL.md (legacy two-field form accepted)."""
+    return parse_skill_document(
+        document,
+        name_max=number("skills.name_max_length"),
+        description_max=number("skills.max_description_chars"),
+        document_max=number("skills.document_max_length"),
+        name_pattern=SKILL_NAME,
+    )
+
+
 def parse_skill(document: str):
-    if len(document) > number("skills.document_max_length"):
-        raise DomainError("skill_too_large", "Skill exceeds 20,000 characters")
-    lines = document.replace("\r\n", "\n").split("\n")
-    if len(lines) < 5 or lines[0] != "---":
-        raise DomainError("skill_format", "Skill needs frontmatter with name and description")
-    try:
-        end = lines.index("---", 1)
-    except ValueError as exc:
-        raise DomainError("skill_format", "Skill frontmatter is not closed") from exc
-    metadata = {}
-    for line in lines[1:end]:
-        key, separator, value = line.partition(":")
-        if not separator or key not in {"name", "description"} or key in metadata:
-            raise DomainError("skill_format", "Only name and description are supported")
-        metadata[key] = value.strip()
-    name = metadata.get("name", "")
-    description = metadata.get("description", "")
-    body = "\n".join(lines[end + 1 :]).strip()
-    if (
-        len(name) > number("skills.name_max_length")
-        or not SKILL_NAME.fullmatch(name)
-        or not 1 <= len(description) <= number("skills.max_description_chars")
-        or not body
-    ):
-        raise DomainError("skill_format", "Skill name, description or body is invalid")
-    return name, description, body
+    """Backward-compatible entry point returning the persisted core fields.
+
+    Tier-3 references and standard metadata are parsed and validated but kept
+    inside the stored body so no schema migration is required.
+    """
+    skill = parse_standard_skill(document)
+    return skill.name, skill.description, skill.body
 
 
 MEMORY_PAGE_SIZE = number("pagination.page_size")
@@ -230,6 +223,48 @@ def render_prompt(base: str, snapshot: dict):
     for skill in snapshot["skills"]:
         pieces.append(f"Skill {skill['name']} ({skill['description']}):\n{skill['body']}")
     if snapshot["memories"]:
+        pieces.append(
+            "Profile memories frozen for this conversation:\n"
+            + "\n".join(f"- {row['content']}" for row in snapshot["memories"])
+        )
+    return "\n\n".join(pieces)
+
+
+def skill_tier1(snapshot: dict) -> str:
+    """Always-present skill metadata lines (name + description only)."""
+    lines = [
+        f"- {row['name']}: {row['description']}"
+        for row in sorted(snapshot.get("skills", []), key=lambda item: item["name"])
+    ]
+    if not lines:
+        return ""
+    return "Available skills (ask to activate one to load its instructions):\n" + "\n".join(lines)
+
+
+def render_skill_tier2(snapshot: dict, name: str) -> str | None:
+    """Load a skill's core instructions on activation (tier-2)."""
+    for row in snapshot.get("skills", []):
+        if row["name"] == name:
+            try:
+                document = parse_standard_skill(row["body"])
+            except Exception:
+                return row["body"]
+            return document.tier2()
+    return None
+
+
+def render_prompt_layered(base: str, snapshot: dict) -> str:
+    """Dynamic layered rendering: tier-1 metadata always, full bodies deferred.
+
+    Unlike ``render_prompt`` this keeps only skill metadata in the static
+    prefix, reducing prompt-cache churn and token cost. Tier-2/tier-3 content
+    is retrieved on activation via ``render_skill_tier2`` and reference lookups.
+    """
+    pieces = [base]
+    tier1 = skill_tier1(snapshot)
+    if tier1:
+        pieces.append(tier1)
+    if snapshot.get("memories"):
         pieces.append(
             "Profile memories frozen for this conversation:\n"
             + "\n".join(f"- {row['content']}" for row in snapshot["memories"])

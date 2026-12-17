@@ -198,6 +198,8 @@ workspace:
   search_max_files: 200
   search_max_file_bytes: 128000
   match_preview_chars: 240
+  search_context_enabled: true
+  search_context_files: 3
   skip_directories: [.git, .state, .idea, .venv, venv, node_modules, __pycache__, .pytest_cache, .ruff_cache, dist, build]
 shell:
   command_max_length: 32000
@@ -247,6 +249,7 @@ harness_report:
   limitations_max_length: 32
   max_chars: 64000
 mcp:
+  discovery_cache_seconds: 30
   name_max_length: 32
   args_max_length: 64
   max_servers: 16
@@ -303,3 +306,43 @@ curation:
   model_output_chars: 10000
   max_candidates: 5
   max_recent_user_turns: 30
+telemetry:
+  enabled: false
+  capture_content: false
+  semconv_version: genai-1.0
+repo_map:
+  enabled: true
+  inject_prefix: true
+  token_budget: 1024
+  symbols_per_file: 12
+  max_file_bytes: 200000
+  max_files: 2000
+  refresh: auto
+  pagerank_damping: 0.85
+tokenizer:
+  enabled: true
+  encoding: auto
+loops:
+  enabled: true
+  repeated_batch_threshold: 2
+  read_saturation_files: 12
+  path_oscillation_threshold: 3
+finalization:
+  enabled: true
+  budget_ratio: 0.85
+context_governance:
+  evidence_ledger_chars: 4000
+  cache_metrics_enabled: true
+skills_runtime:
+  dynamic_layers: true
+hooks:
+  enabled: false
+  max_handlers: 16
+orchestration:
+  strict_summaries: false
+  verification_enabled: false
+plan_mode:
+  enabled: true
+rewind:
+  enabled: true
+  max_snapshots: 20

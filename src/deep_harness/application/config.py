@@ -85,6 +85,25 @@ class ExecutionSettings(BaseModel):
         return self
 
 
+class TelemetrySettings(BaseModel):
+    """Read-side observability policy. Disabled and content-free by default.
+
+    Traces are derived from the durable event ledger; enabling telemetry never
+    changes execution, only whether a derived trace is retained for inspection.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    enabled: bool = False
+    capture_content: bool = False
+    semconv_version: str = Field(default="genai-1.0", min_length=1, max_length=32)
+
+
+def load_telemetry_settings(path: Path | None = None) -> TelemetrySettings:
+    settings = defaults_for("telemetry", TelemetrySettings.model_fields)
+    settings.update(_operator_section(path, "telemetry", TelemetrySettings))
+    return TelemetrySettings.model_validate(settings)
+
+
 def _operator_section(path, section, model):
     values = read_operator_config(path).get(section, {})
     shared = defaults_for(section, values)

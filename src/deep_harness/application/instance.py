@@ -7,7 +7,7 @@ from pathlib import Path
 from filelock import FileLock, Timeout
 from jsonschema import Draft202012Validator
 
-from deep_harness.application.config import ExecutionSettings
+from deep_harness.application.config import ExecutionSettings, load_telemetry_settings
 from deep_harness.application.instance_config import WorkspaceSettings
 from deep_harness.application.jobs import ConfiguredStep, CreateJob, StagePlan
 from deep_harness.application.workspace import CODING_RESEARCH_TOOLS, READ_TOOLS
@@ -38,6 +38,7 @@ class InstanceHost:
     ):
         self.settings = settings
         self.state_dir = state_dir.resolve()
+        self.telemetry_settings = load_telemetry_settings(config_path)
         self.models = ModelCatalog(
             {
                 name: CatalogEntry(
@@ -105,6 +106,7 @@ class InstanceHost:
             executor=self.executor if workspace.mode == "sandbox" else None,
             upload_limit=self.settings.limits.max_upload_bytes,
             mcp_objects={name: tools or {}},
+            telemetry_settings=self.telemetry_settings,
         )
 
     @property

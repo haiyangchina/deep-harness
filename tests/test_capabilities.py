@@ -34,7 +34,8 @@ def test_manifest_describes_four_core_capabilities():
     ]
     assert all("sub_capabilities" not in cap for cap in data["capabilities"])
     assert data["core_tools"] == list(CORE_TOOLS)
-    assert len(CORE_TOOLS) == 10 and "local_time" not in CORE_TOOLS
+    assert len(CORE_TOOLS) == 11 and "local_time" not in CORE_TOOLS
+    assert "repo_map" in CORE_TOOLS
     assert set(WEB_TOOLS) <= set(CORE_TOOLS)
     assert set(WEB_TOOLS) <= set(READ_ONLY_CORE)
     assert set(data["extensions"]) == set(EXTENSION_TOOLS)
@@ -73,7 +74,7 @@ def test_api_contract_accepts_research_web():
 
 
 def test_workspace_constants_are_derived():
-    assert set(READ_ONLY_CORE) == {"read", "list_files", "search_files", *WEB_TOOLS}
+    assert set(READ_ONLY_CORE) == {"read", "list_files", "search_files", "repo_map", *WEB_TOOLS}
     assert not set(WEB_TOOLS) & MUTATING_TOOLS
     assert set(READ_TOOLS) == set(READ_ONLY_CORE)
     assert {"write", "edit", "bash", "apply_patch"} <= MUTATING_TOOLS

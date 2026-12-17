@@ -77,6 +77,7 @@ def test_core_grant_has_no_special_case_commands():
         "read",
         "list_files",
         "search_files",
+        "repo_map",
         "write",
         "edit",
         "bash",

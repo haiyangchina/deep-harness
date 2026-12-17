@@ -18,11 +18,13 @@ from deep_harness.application.capabilities import (
     derive_grants,
 )
 from deep_harness.application.coding_evidence import coding_evidence, reading_evidence
-from deep_harness.application.config import ExecutionSettings
+from deep_harness.application.config import ExecutionSettings, TelemetrySettings
 from deep_harness.application.curation import CurationService, auto_curation_enabled
 from deep_harness.application.development_processes import DevelopmentProcesses
+from deep_harness.application.hooks import HookBus
 from deep_harness.application.jobs import JobService
 from deep_harness.application.lifecycle import drain_tasks, mutation
+from deep_harness.application.rewind import RewindLedger
 from deep_harness.application.scopes import ProfileResolver
 from deep_harness.application.session_deletion import SessionDeletion
 from deep_harness.application.session_runtime import SessionRuntime
@@ -42,7 +44,11 @@ from deep_harness.infrastructure.change_bundles import BundleStore
 from deep_harness.infrastructure.delegations import DelegationLedger
 from deep_harness.infrastructure.delivery import ImportedDelivery, TaskDelivery
 from deep_harness.infrastructure.executions import ExecutionLedger
-from deep_harness.infrastructure.knowledge import KnowledgeStore, render_prompt
+from deep_harness.infrastructure.knowledge import (
+    KnowledgeStore,
+    parse_standard_skill,
+    render_prompt,
+)
 from deep_harness.infrastructure.leases import acquire_lease
 from deep_harness.infrastructure.permissions import change_permissions
 from deep_harness.infrastructure.receipts import ReceiptLedger
@@ -50,6 +56,7 @@ from deep_harness.infrastructure.reconciliation import reconcile
 from deep_harness.infrastructure.session_management import SessionManagement
 from deep_harness.infrastructure.store import BusinessStore
 from deep_harness.infrastructure.task_workspaces import TaskWorkspaces, finish_io, workspace_lease
+from deep_harness.infrastructure.telemetry import JsonLinesExporter, TelemetryService
 from deep_harness.infrastructure.web import WebClient
 from deep_harness.infrastructure.web.settings import WebSettings
 from deep_harness.runtime.deep import HarnessRuntime
@@ -82,6 +89,7 @@ class ProfileApplication:
         connectors=None,
         executor=None,
         upload_limit=None,
+        telemetry_settings=None,
     ):
         self.scope = scope
         self.workspaces = TaskWorkspaces(scope)
@@ -99,7 +107,19 @@ class ProfileApplication:
         self.jobs = JobService(self)
         self.delegations = DelegationLedger(self.store, self.executions)
         self.receipts = ReceiptLedger(self.store, self.executions)
+        self.telemetry_settings = telemetry_settings or TelemetrySettings()
+        exporter = None
+        if self.telemetry_settings.enabled:
+            exporter = JsonLinesExporter(scope.home / "telemetry" / "traces.jsonl")
+        self.telemetry = TelemetryService(
+            self.store,
+            capture_content=self.telemetry_settings.capture_content,
+            profile_id=scope.profile_id,
+            exporter=exporter,
+        )
         self.knowledge = KnowledgeStore(self.store)
+        self.hook_bus = HookBus()
+        self.rewind_ledger = RewindLedger(scope.workspace, scope.home / "rewind")
         self.curator = CurationService(self.store, model)
         self.auto_curate = False
         self.mcp = McpRegistry(scope, objects=mcp_objects, connectors=connectors)
@@ -409,6 +429,24 @@ class ProfileApplication:
         return handle
 
     @mutation
+    async def steer(self, session_id, submission_id, text):
+        """Inject operator guidance into a live session as a follow-up admission.
+
+        Steering never mutates an in-flight model call. The new admission is
+        durably queued through the normal path and is consumed at the next safe
+        boundary, so it obeys the same snapshot, budget and approval rules.
+        """
+        session = await self.store.get_session(session_id, "operator")
+        await self.sessions.validate(session)
+        if not text.strip():
+            raise DomainError("input_empty", "Steering text must not be empty")
+        admission = await self.store.admit(
+            session, principal="operator", submission_id=submission_id, text=text
+        )
+        self.schedule(session.id)
+        return admission
+
+    @mutation
     async def steer_delegation(self, session_id, delegation_id, submission_id, text):
         row = await self.get_delegation(session_id, delegation_id)
         if row["mode"] != "background" or not row["child_session_id"]:
@@ -442,6 +480,25 @@ class ProfileApplication:
                     await self.cancel_pending_admission(child_id, admission.id)
             await self.delegations.reconcile_background()
         return await self.get_delegation(session_id, delegation_id)
+
+    def register_hook(self, event, name, handler) -> None:
+        """Register an operator-supplied lifecycle hook at tool/model boundaries."""
+        self.hook_bus.register(event, name, handler)
+
+    def rewind(self, admission_id: str) -> list[str]:
+        """Restore files captured for an admission to their pre-write bytes."""
+        return self.rewind_ledger.rewind(admission_id)
+
+    def rewind_history(self) -> list[dict]:
+        return self.rewind_ledger.history()
+
+    async def session_memory(self, session_id: str) -> str:
+        """Derive a structured, evidence-only memory of a session."""
+        from deep_harness.domain.session_memory import derive_memory
+
+        session = await self.store.get_session(session_id, "operator")
+        events = await self.store.event_history(session_id)
+        return derive_memory(events, title=session.id).render()
 
     def runtime(
         self,
@@ -490,7 +547,10 @@ class ProfileApplication:
             kwargs["pause_probe"] = lambda: self.jobs.ledger.paused(job_id)
         if self.models is not None:
             kwargs["model_lock"] = self.models.slots[model_id or self.models.default]
-        return runtime_type(**kwargs)
+        instance = runtime_type(**kwargs)
+        instance.gateway.set_hook_bus(self.hook_bus)
+        instance.gateway.rewind_ledger = self.rewind_ledger
+        return instance
 
     async def drain(self, session_id: str):
         async with self.locks.setdefault(session_id, asyncio.Lock()):
@@ -1063,8 +1123,25 @@ class ProfileApplication:
         await reconcile(self.store, session_id, admission_id, generation, evidence, effects)
         return await self.sessions.status(session_id)
 
-    @mutation
+    async def trace(self, session_id, admission_id):
+        """Return a read-only derived trace for one admission.
+
+        Telemetry is diagnostic: it never mutates execution state. Callers must
+        own the session (project scope already enforces profile isolation).
+        """
+        trace = await self.telemetry.trace(session_id, admission_id)
+        return trace.as_dict()
+
     async def install_skill(self, document):
+        parsed = parse_standard_skill(document)
+        # allowed-tools must be real, known tools; a session still narrows them
+        # further through its frozen grants.
+        unknown = set(parsed.allowed_tools) - set(TOOL_ARGUMENTS)
+        if unknown:
+            raise DomainError(
+                "skill_tool_binding",
+                "Skill declares unknown tools: " + ", ".join(sorted(unknown)),
+            )
         return await self.knowledge.add_skill(document)
 
     @mutation
@@ -1108,8 +1185,10 @@ class ProjectHost:
         connectors=None,
         executor=None,
         upload_limit=None,
+        telemetry_settings=None,
     ):
         self.profiles = ProfileResolver(state_dir, workspace)
+        self.telemetry_settings = telemetry_settings
         self.model_factory = model_factory or (lambda scope: DiagnosticModel())
         self.recover_queued = recover_queued
         self.execution_limits = execution_limits
@@ -1150,6 +1229,7 @@ class ProjectHost:
                     connectors=self.connectors,
                     executor=self.executor,
                     upload_limit=self.upload_limit,
+                    telemetry_settings=self.telemetry_settings,
                 ).start()
             return self.apps[profile_id]
 

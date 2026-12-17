@@ -7,9 +7,10 @@ from sqlalchemy import func, select
 
 from deep_harness.domain.models import DomainError
 from deep_harness.infrastructure import schema as s
+from deep_harness.infrastructure.tokenizer import count_messages, count_tokens
 from deep_harness.runtime.images import image_content, included_ids
 from deep_harness.runtime.models import with_timeout
-from deep_harness.server_config import number
+from deep_harness.server_config import number, setting
 
 
 async def usage_totals(store, session_id, admission_id=None):
@@ -36,7 +37,19 @@ async def usage_totals(store, session_id, admission_id=None):
         return totals
 
 
-def normalized_usage(response, prompt, messages):
+def _model_from_runtime(runtime):
+    """Best-effort model name for tokenizer selection, never required."""
+    model = getattr(runtime, "model", None)
+    identity = getattr(model, "identity", None)
+    if isinstance(identity, dict):
+        name = identity.get("name") or identity.get("model")
+        if isinstance(name, str):
+            return name
+    name = getattr(model, "model", None) or getattr(model, "name", None)
+    return name if isinstance(name, str) else None
+
+
+def normalized_usage(response, prompt, messages, *, model=None):
     reported = response.get("usage") or {}
     if "input_tokens" in reported and "output_tokens" in reported:
         return {
@@ -47,13 +60,24 @@ def normalized_usage(response, prompt, messages):
             ),
             "estimated": False,
         }
-    # Explicit estimate, never represented as provider billing or an exact tokenizer count.
-    inputs = (
-        len(prompt.encode("utf-8")) + len(json.dumps(messages, ensure_ascii=False).encode("utf-8"))
-    ) // 3 + 1
-    outputs = (
-        len(json.dumps(response.get("content", ""), ensure_ascii=False).encode("utf-8")) // 3 + 1
-    )
+    # Explicit estimate. tiktoken improves the count for known encodings; the
+    # result is still reported as estimated because it is not provider billing.
+    enabled = bool(setting("tokenizer.enabled"))
+    configured = str(setting("tokenizer.encoding"))
+    encoding = None if configured == "auto" else configured
+    if enabled:
+        inputs = count_tokens(prompt, model=model, encoding=encoding)["tokens"]
+        inputs += count_messages(messages, model=model, encoding=encoding)["tokens"]
+        content = response.get("content", "")
+        content = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+        outputs = count_tokens(content, model=model, encoding=encoding)["tokens"]
+    else:
+        inputs = (
+            len(prompt.encode("utf-8"))
+            + len(json.dumps(messages, ensure_ascii=False).encode("utf-8"))
+        ) // 3 + 1
+        encoded = json.dumps(response.get("content", ""), ensure_ascii=False).encode("utf-8")
+        outputs = len(encoded) // 3 + 1
     return {
         "input_tokens": inputs,
         "output_tokens": outputs,
@@ -62,7 +86,13 @@ def normalized_usage(response, prompt, messages):
     }
 
 
-def estimated_input(prompt, messages):
+def estimated_input(prompt, messages, *, model=None):
+    if bool(setting("tokenizer.enabled")):
+        configured = str(setting("tokenizer.encoding"))
+        encoding = None if configured == "auto" else configured
+        return count_tokens(prompt, model=model, encoding=encoding)["tokens"] + count_messages(
+            messages, model=model, encoding=encoding
+        )["tokens"]
     return (
         len(prompt.encode("utf-8")) + len(json.dumps(messages, ensure_ascii=False).encode("utf-8"))
     ) // 3 + 1
@@ -72,12 +102,13 @@ class Inference:
     def __init__(self, runtime):
         self.runtime = runtime
 
-    async def invoke(self, key, messages):
+    async def invoke(self, key, messages, *, enforce_budget=True):
         runtime = self.runtime
         usage = await usage_totals(runtime.store, runtime.session.id, runtime.claim.admission.id)
-        if (
-            usage["total_tokens"] + estimated_input(runtime.session.prompt, messages)
-            >= runtime.limits.max_run_tokens
+        model_name = _model_from_runtime(runtime)
+        projected = estimated_input(runtime.session.prompt, messages, model=model_name)
+        if enforce_budget and (
+            usage["total_tokens"] + projected >= runtime.limits.max_run_tokens
         ):
             raise DomainError("budget_exhausted", "Per-run token budget exhausted")
         image_turns = [
@@ -107,7 +138,10 @@ class Inference:
                 ),
                 runtime.model.request_timeout,
             )
-        return {**response, "usage": normalized_usage(response, runtime.session.prompt, messages)}
+        return {
+            **response,
+            "usage": normalized_usage(response, runtime.session.prompt, messages, model=model_name),
+        }
 
     async def stream(self, key, messages):
         runtime = self.runtime

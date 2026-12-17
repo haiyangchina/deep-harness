@@ -1,4 +1,4 @@
-# v1.1.8 Web 接口与业务扩展
+# v1.2.0 Web 接口与业务扩展
 
 Web 服务运行一个 Uvicorn worker。实例锁保护状态卷，每个登记的工作目录对应一个内部 Profile。Electron 和 Web 使用同一份工作台构建与工作区接口。本机部署使用回环 Bearer，服务器部署由可信入口控制访问。启动命令、反向代理和备份操作见[部署指南](deploy/README.md)。
 

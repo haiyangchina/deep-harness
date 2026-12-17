@@ -19,6 +19,7 @@ from mcp.client.streamable_http import streamable_http_client
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from deep_harness.domain.identity import fingerprint
+from deep_harness.domain.mcp_cache import DiscoveryCache
 from deep_harness.domain.models import DomainError
 from deep_harness.server_config import number
 
@@ -143,6 +144,9 @@ class McpRegistry:
         if set(self.servers) & set(self.objects):
             raise DomainError("mcp_config", "In-process MCP test server duplicates configured name")
         self.catalog_cache = {}
+        self.discovery_cache = DiscoveryCache(
+            ttl_seconds=number("mcp.discovery_cache_seconds")
+        )
         self.connections = {}
         self.connection_locks = {}
         self.token_storage = {name: MemoryTokenStorage() for name in self.servers}
@@ -262,8 +266,18 @@ class McpRegistry:
                 if name == "http" and self.connectors is not None and self.connectors.catalog:
                     catalog.update(self.connectors.catalog)
                 else:
-                    async with self.client(name) as client:
-                        catalog.update(await self._list_catalog(name, client))
+                    config = self.servers.get(name)
+                    key = self.discovery_cache.key(name, config) if config else None
+                    config_hash = fingerprint(config.model_dump(mode="json")) if config else ""
+                    server_catalog = (
+                        self.discovery_cache.get(key, config_hash) if key is not None else None
+                    )
+                    if server_catalog is None:
+                        async with self.client(name) as client:
+                            server_catalog = await self._list_catalog(name, client)
+                        if key is not None:
+                            self.discovery_cache.put(key, config_hash, server_catalog)
+                    catalog.update(server_catalog)
                 if len(catalog) > number("mcp.max_tools"):
                     raise DomainError("mcp_schema", "MCP catalog exceeds the configured tool limit")
         self.catalog_cache.update(catalog)

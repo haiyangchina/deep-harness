@@ -30,6 +30,7 @@ from deep_harness.application.atomic_files import (
 from deep_harness.application.capabilities import READ_ONLY_SCOPES
 from deep_harness.application.patches import PatchArgs, prepare_file
 from deep_harness.application.permissions import approval_reason, approval_scope, sensitive_path
+from deep_harness.application.repo_map import RepoMapService
 from deep_harness.application.shell import BashArgs, bash, shell_command
 from deep_harness.application.symbols import NavigationArgs, SymbolArgs, symbols
 from deep_harness.application.web_tools import (
@@ -57,13 +58,13 @@ from deep_harness.infrastructure.task_workspaces import (
     run_workspace_process,
     workspace_lease,
 )
-from deep_harness.server_config import number
+from deep_harness.server_config import number, setting
 
 logger = logging.getLogger(__name__)
 PROJECT_WRITERS = frozenset({"write", "edit", "apply_patch", "bash"})
 LOCAL_READS = frozenset({
     "read", "list_files", "read_files", "search_files", "symbols", "project_instructions",
-    "code_navigation",
+    "code_navigation", "repo_map",
 })
 _READ_SLOTS = WeakKeyDictionary()
 _DIRECTORY_SLOTS = WeakKeyDictionary()
@@ -116,6 +117,12 @@ async def local_io(function, *args):
     return await asyncio.shield(operation)
 
 
+class RepoMapArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(default=".", min_length=1)
+    refresh: bool = False
+
+
 class SaveMemoryArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     content: str = Field(min_length=1, max_length=number("memory.content_max_length"))
@@ -131,6 +138,17 @@ class DelegateTaskArgs(BaseModel):
     )
     isolate: bool | None = Field(
         default=None, description="For synchronous implementation, use a separate task copy"
+    )
+    mode: Literal["fork", "teammate", "worktree"] | None = Field(
+        default=None,
+        description=(
+            "Orchestration mode: fork inherits context, teammate uses a separate "
+            "context with file-based communication, worktree isolates changes."
+        ),
+    )
+    verify: bool = Field(
+        default=False,
+        description="Run an independent checker over a coding specialist's result.",
     )
 
 
@@ -157,6 +175,7 @@ TOOL_ARGUMENTS = {
     "symbols": SymbolArgs,
     "code_navigation": NavigationArgs,
     "save_memory": SaveMemoryArgs,
+    "repo_map": RepoMapArgs,
     "delegate_task": DelegateTaskArgs,
     "check_delegation": CheckDelegationArgs,
     "merge_delegations": MergeDelegationArgs,
@@ -220,12 +239,22 @@ TOOL_DESCRIPTIONS = {
         "Provide the identifier as query to enable fallback search."
     ),
     "save_memory": "Save a stable profile memory for future sessions after human approval.",
+    "repo_map": (
+        "Generate a token-budgeted, read-only repository symbol map: ranked class/function "
+        "signatures with file paths, built from tree-sitter parsing and a reference graph. "
+        "Use it first to orient in a large or unfamiliar codebase, then read_files on specific "
+        "hits. Set refresh=true after edits to rebuild. It contains signatures only, not bodies."
+    ),
     "delegate_task": (
         "Ask an isolated research or coding Deep specialist to complete a bounded task. "
         "It inherits only the corresponding granted tools; writes and commands require approval. "
         "Set background=true to launch an independent durable child session and receive a handle "
         "immediately; its work can continue after this turn. A synchronous child shares this "
-        "run's budget; a background child has its own budget."
+        "run's budget; a background child has its own budget. "
+        "mode=fork inherits context for a parallel branch, mode=teammate uses an independent "
+        "context communicating via files, mode=worktree isolates changes until merge. "
+        "Research children must return a bounded JSON summary (files, findings, limitations), "
+        "not full file bodies; use this for exploring 20+ files."
     ),
     "check_delegation": "Read the durable status and latest result of one delegated task.",
     "merge_delegations": (
@@ -277,6 +306,7 @@ class ToolGateway:
         executor=None,
         coding_workspace=None,
         tool_timeout_seconds=None,
+        rewind_ledger=None,
     ):
         self.scope = scope
         self.session = session
@@ -293,6 +323,33 @@ class ToolGateway:
             if tool_timeout_seconds is not None
             else number("execution.tool_execution_timeout_seconds")
         )
+        self._hook_bus = None
+        self.rewind_ledger = rewind_ledger
+
+    def capture_rewind(self, call: ToolCall, arguments, admission_id: str) -> None:
+        """Snapshot file bytes before an admitted mutation for later rewind.
+
+        bash is excluded because its write targets are not statically known.
+        Capture is best-effort: a failure never blocks the write itself.
+        """
+        if self.rewind_ledger is None or not self.rewind_ledger.enabled:
+            return
+        if call.name == "bash":
+            return
+        try:
+            if call.name in {"write", "edit"}:
+                paths = [arguments.path]
+            elif call.name == "apply_patch":
+                paths = [item.path for item in arguments.files]
+            else:
+                return
+            self.rewind_ledger.capture(admission_id, paths)
+        except (DomainError, OSError, ValueError):
+            return
+
+    def set_hook_bus(self, bus) -> None:
+        """Attach an operator-owned HookBus for lifecycle dispatch at this boundary."""
+        self._hook_bus = bus
 
     def validate(self, call: ToolCall) -> BaseModel:
         if call.name not in self.session.tools:
@@ -377,14 +434,26 @@ class ToolGateway:
 
     async def execute(self, call: ToolCall) -> str:
         arguments = self.validate(call)
+        if self._hook_bus is not None:
+            decision, _ = self._hook_bus.pre_tool(
+                tool_name=call.name,
+                session_id=self.session.id,
+                admission_id=self.claim.admission.id,
+                arguments=call.arguments,
+            )
+            self._hook_bus.enforce(decision)
         if call.name not in LOCAL_READS:
             await self._preflight(call, arguments)
         key = f"{self.claim.admission.id}:{call.id}"
         project_write = call.name in PROJECT_WRITERS
         if project_write:
+            self.capture_rewind(call, arguments, self.claim.admission.id)
             await self._progress("workspace.waiting", key, call.name, phase="waiting")
         async with workspace_lease(self.scope.workspace) if project_write else nullcontext():
-            return await self._execute(call, arguments, key)
+            result = await self._execute(call, arguments, key)
+        if self._hook_bus is not None:
+            self._hook_bus.post_tool(tool_name=call.name, result=result, session_id=self.session.id)
+        return result
 
     async def _execute(self, call, arguments, key):
         digest = fingerprint({"name": call.name, "arguments": call.arguments})
@@ -653,7 +722,10 @@ class ToolGateway:
                 payload = json.dumps({
                     "name": name, "arguments": arguments.model_dump(),
                     "scope": asdict(self.scope), "permission_mode": self.session.permission_mode,
-                    "include_context": self.coding_workspace is not None and name == "search_files",
+                    "include_context": name == "search_files" and bool(
+                        setting("workspace.search_context_enabled")
+                        or (self.coding_workspace is not None)
+                    ),
                 }, default=str).encode("utf-8")
                 output = await run_workspace_process("workspace_reader", payload)
             if "error" in output:
@@ -664,6 +736,19 @@ class ToolGateway:
                 worker_ms=round((loop.time() - started) * 1000),
             )
             return json.dumps(result, ensure_ascii=False)
+        if name == "repo_map":
+            root = self.path(arguments.path)
+            if not root.is_dir():
+                raise DomainError("not_directory", "Choose a workspace directory")
+            service = RepoMapService(root)
+            result = service.refresh(force=bool(arguments.refresh))
+            return json.dumps({
+                "map": result.text,
+                "files_indexed": result.files_indexed,
+                "symbols_indexed": result.symbols_indexed,
+                "token_budget": int(number("repo_map.token_budget")),
+                "digest": result.digest,
+            }, ensure_ascii=False)
         if name in {"read", "list_files", "symbols"}:
             handler = {
                 "read": read_file_evidence, "list_files": list_files,

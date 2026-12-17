@@ -4,6 +4,7 @@ import json
 
 from sqlalchemy import insert, select, update
 
+from deep_harness.domain.evidence_ledger import extract_evidence
 from deep_harness.domain.identity import fingerprint
 from deep_harness.domain.models import DomainError
 from deep_harness.infrastructure import schema as s
@@ -81,6 +82,38 @@ def clip_tool_outputs(messages, fits):
     return None
 
 
+def micro_compact(messages, *, fits, ledger_chars):
+    """Replace older tool results with a compact evidence ledger before clipping.
+
+    The persisted transcript is untouched; only the projected view is rewritten.
+    Returns the projected list when the ledger makes it fit, otherwise None so
+    the caller can fall back to ordinary clipping. Evidence rows use path:line,
+    exit codes and hit counts, then the full tool messages are dropped.
+    """
+    if ledger_chars <= 0:
+        return None
+    ledger = extract_evidence(messages, limit_chars=ledger_chars)
+    if not ledger:
+        return None
+    tool_indices = [
+        index for index, message in enumerate(messages)
+        if message["role"] == "tool" and index < len(messages) - 1
+    ]
+    if not tool_indices:
+        return None
+    candidate = [dict(message) for message in messages]
+    # Keep every tool message in place so assistant tool_calls keep their matching
+    # tool results; only the payload is replaced by a pointer to the compact ledger.
+    for index in tool_indices:
+        candidate[index]["content"] = "[compacted; see evidence ledger]"
+    candidate.append({
+        "id": f"evidence-ledger:{fingerprint(ledger)[:16]}",
+        "role": "user",
+        "content": "Compacted tool evidence (re-run a tool to re-read details):\n" + ledger,
+    })
+    return candidate if fits(candidate) else None
+
+
 class ContextProjector:
     def __init__(self, store, executions, limits):
         self.store = store
@@ -145,7 +178,15 @@ class ContextProjector:
         while over(remaining):
             turn, rest = first_turn(remaining)
             if not turn or any(message["id"] == f"{claim.admission.id}:user" for message in turn):
-                # With no completed turn to archive, trim oversized tool results.
+                # With no completed turn to archive, prefer an evidence ledger over
+                # raw truncation so established facts survive compaction.
+                ledger_chars = int(number("context_governance.evidence_ledger_chars"))
+                compacted = micro_compact(
+                    remaining, fits=lambda rows: not over(rows), ledger_chars=ledger_chars,
+                )
+                if compacted is not None:
+                    remaining = compacted
+                    break
                 clipped = clip_tool_outputs(remaining, lambda rows: not over(rows))
                 if clipped is None:
                     raise DomainError(

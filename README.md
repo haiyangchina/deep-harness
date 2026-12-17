@@ -1,4 +1,4 @@
-# deep-harness v1.1.8
+# deep-harness v1.2.0
 
 deep-harness 是可在本机或服务器运行的 Python Agent 宿主，提供 CLI、Windows 桌面端、免登录浏览器工作台和 REST/SSE API。CLI 默认使用本机 Ollama 的 `qwen3.5:9b`。各入口复用统一的会话授权、审批、回执和恢复机制。
 
@@ -12,10 +12,84 @@ deep-harness 是可在本机或服务器运行的 Python Agent 宿主，提供 C
 
 使用专用 `deep-harness` Conda Python 3.12 环境。Windows 下先准备环境，再按需启动桌面端。
 
+项目有几种启动方式，取决于你想用哪个入口：
+
+## 1. 首次准备环境（Windows PowerShell）
+
 ```powershell
 .\scripts\bootstrap.ps1
+```
+
+会创建专用 `deep-harness` Conda 环境（Python 3.12）。
+
+## 2. 桌面端
+
+```powershell
 .\scripts\start-desktop.ps1
 ```
+
+后续启动可跳过依赖安装：
+
+```powershell
+.\scripts\start-desktop.ps1 -SkipInstall
+```
+
+手动方式：
+
+```powershell
+conda activate deep-harness
+cd desktop
+npm ci
+npm start
+```
+
+启动后在桌面里选择 Python、工作目录、状态目录和 Profile。默认模型是本机 Ollama 的 `qwen3.5:9b`。
+
+## 3. CLI
+
+```powershell
+conda activate deep-harness
+deep-harness --state-dir .state --workspace . repl
+```
+
+单次提问：
+
+```powershell
+deep-harness --state-dir .state --workspace . chat "分析这个项目" --harness research
+```
+
+离线诊断（不依赖在线模型）：
+
+```powershell
+deep-harness --state-dir .state --workspace . --provider diagnostic chat "/read README.md"
+```
+
+## 4. REST 服务
+
+```powershell
+deep-harness --state-dir .state --workspace . serve
+```
+
+Bearer token 会保存在状态目录的 `operator.token`。
+
+## 5. 浏览器工作台
+
+先在 `desktop/` 构建前端：
+
+```powershell
+cd desktop
+npm run build
+cd ..
+```
+
+然后从仓库根目录启动：
+
+```powershell
+deep-harness --state-dir .state/web web --instance-config examples/instance.yaml
+```
+
+浏览器访问 `http://127.0.0.1:8765`。
+
 
 桌面端启动时选择 Python、工作区、状态目录和 Profile。CLI 使用同一个 Python 环境。为不同工作区使用独立的状态目录。程序初始化空目录，使用现行数据库结构和会话契约。
 

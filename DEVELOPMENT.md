@@ -1,4 +1,4 @@
-# v1.1.8 开发状态
+# v1.2.0 开发状态
 
 ## Coding Agent 优化
 
@@ -47,3 +47,140 @@
 - Web 编码会话为任务保留受管文件副本。Docker 命令及 Web 开发进程只挂载该副本，均禁用网络并限制资源。重启后可重新挂载任务副本，遗留进程由实例检查和清理，结果未知的进程不会自动重启。Web 可下载编码 diff 和变更包。
 - 服务器首版支持单 worker。配置由运维维护，工作流采用静态顺序定义，文件产物采用本地状态卷。
 - Web 工作台提供对话、工作流、审批、附件和结果下载。桌面端保留本机文件选择、运行配置及原有管理界面。
+
+## Harness 能力演进（v1.2.0）
+
+以下能力按 P0 → P1 分期落地，每期以 `scripts/run_tests.sh` 全量回归为门禁。原则是纯增量、领域类型独立于框架、默认关闭时无行为变化。
+
+### P0-A 可观测性（已接入）
+
+- `domain/telemetry.py` 定义框架无关的 Span/Trace 类型、W3C `traceparent` 编解码与脱敏；`infrastructure/telemetry.py` 从既有审计事件账本**只读派生** `invoke_agent → chat → execute_tool` span 树，不修改运行时、不侵入模型调用。
+- 属性遵循 OTel GenAI 语义约定（`gen_ai.system`、`gen_ai.request.model`、`gen_ai.usage.*`、`gen_ai.tool.name`）；trace_id 由 session+admission 指纹稳定派生。内容捕获默认关闭，开启时仍按凭据关键字递归脱敏。
+- `ProfileApplication.trace()` 与 `GET /sessions/{id}/admissions/{id}/trace` 暴露单条 admission 的派生轨迹。导出默认写入 `scope.home/telemetry/traces.jsonl`（`JsonLinesExporter`），由 `[telemetry]` 配置段控制（`enabled`、`capture_content`）。
+- **Parity 缺口**：当前环境仅安装 OTel API，未装 SDK/OTLP exporter，因此使用自有 Span 类型 + JSONL 导出，尚未直接产出 OTLP 信号或标准 Jaeger 后端。语义约定版本未作为契约常量锁定，后续接 OTLP 时需处理属性名漂移。
+
+### P0-B 标准 Skills（已接入）
+
+- `domain/skills.py` 兼容 agentskills.io 的 `SKILL.md` + YAML frontmatter（`name`/`description`/`allowed-tools`/`license`/`compatibility`），支持 metadata 常驻、body 触发载入、`references/` 三级渐进披露。
+- `install_skill()` 安装时用 `parse_standard_skill()` 解析校验，`allowed-tools` 必须属于已知工具全集；旧的两字段格式保持兼容（legacy body 视为无工具绑定）。
+- **实现方式**：完整规范化文档存于现有 body 列，无 schema 迁移。**Parity 缺口**：工具绑定在**安装时**对全工具集校验，未在会话创建时对已冻结的授权子集再校验；渐进披露目前是解析层能力，模型提示渲染尚未按层级动态加载。
+
+### P0-C 上下文工作台（领域层，未接入运行时）
+
+- `domain/context_workbench.py` 形式化 SELECT/WRITE/COMPRESS/ISOLATE 四操作、显式 Context Budget 表（`budget_from_limits` 复用现有固定开销会计）、Continuation Package 结构化续行与压缩后完整性校验。
+- **Parity 缺口**：以纯领域模块 + 单测交付，尚未改造 `ContextProjector` 采用预算表与 80% 触发线；`budget_from_limits` 从 `server_config` 读取 `prompt_overhead_chars`（不新增 ExecutionSettings 字段）。
+
+### P1-A MCP 发现缓存（已接入）
+
+- `domain/mcp_cache.py` 提供配置绑定的 TTL 发现缓存；`McpRegistry._discover` 按 server 缓存工具目录。调用的 `cache_mode="refresh"` 零信任重校验保持不变，避免陈旧 schema 被派发。
+- **Parity 缺口**：未做完整协议版本协商或 MRTR `inputRequired` 审批流重接（SDK 2.3 已处理协议层；重接审批台账涉及流程重设计，收益需实测）。
+
+### P1-B LLM-as-Judge 评测（领域/应用层，未接入脚本）
+
+- `domain/evaluation.py` 定义 rubric 评分类型；`application/evaluation.py` 的 `JudgeService` 通过 judge 模型端口打分，支持确定性 rubric 渲染、采样率、prompt 版本与人工校准记录，评测对象为模型+Harness 整体并纳入 token/延迟/成本指标。
+- **Parity 缺口**：尚未接入 `scripts/evaluate_*` 作为回归门禁，judge prompt 未纳入版本库管理，测试使用替身模型（不依赖在线模型）。
+
+### P1-C Steer 与定时（部分接入）
+
+- `ProfileApplication.steer()` 将转向作为后续 admission 注入，经正常受理路径在下一安全轮次生效（非推理中途改写），并暴露 `POST /sessions/{id}/steer`。
+- `domain/schedule.py` 提供 cron 风格 spec 解析、next-fire 计算、幂等 submission key 与 last-fired 去重。
+- **Parity 缺口**：调度器仍为领域层模块，尚未接入宿主后台循环与持久化；cron 定时触发尚未真正驱动 admission。
+
+### P2 — AutoHarness Trace 驱动自改进（已实现，operator 驱动）
+
+- `domain/autoharness.py` 从已派生的 Trace **只读**识别四类失败模式（工具超时、工具失败、预算压力、上下文压力），仅检查 span 元数据（status、error_code、finish_reasons），不读取提示词或工具内容。
+- 提案被严格限定：只有 `ALLOWED_KEYS` 中的 7 个数值预算键可被调整，按 `max_ratio`（默认 1.25）与绝对 `ceiling` 取更严者约束幅度；需至少 `min_evidence`（默认 2）条不同 trace 佐证；`max_proposals` 限制数量。权限模式、模型、提示词、工具授权**永不**进入提案。提案指纹确定、证据绑定到 trace/span id，可审计可重放。
+- `application/autoharness.py` 实现 `observe → approve → apply → verify_and_accept` 门禁：审批 token 绑定提案与 owner、单次有效、可过期；`apply` 只把补丁交给 `PatchSink` 端口并记录结果，**不直接修改运行配置**；未知写入结果被冻结、禁止自动重试，须 `reconcile_unknown` 由人显式确认；`verify_and_accept` 必须注入回归验证回调（如由 `scripts/run_tests.sh` 支撑）通过才接受，验证异常一律视为失败。每次状态迁移写入 `AuditLog` 端口。
+- **Parity / 边界**：AutoHarness 是 operator 驱动的库，**未**把 approve/apply 暴露为 HTTP 或桌面端点——那会绕过人工审批门禁。未提供持久化审批台账与分支隔离沙箱（补丁由 sink 决定如何落地），也未接入调度器自动 observe。与「未知写入不重试、显式 owner、可审计」原则保持一致。
+
+### P2 探索项（未实现）
+
+A2A 外部 Agent 协作、多模型智能路由与提示缓存尚未实现（本轮未选择）。
+
+## 对标 Claude Code / Codex 的 Agent 工程基建（v1.2.0）
+
+依据 VILA-Lab 对 Claude Code v2.1.88 源码的分析（arXiv 2604.14228）：51.2 万行代码中仅 1.6% 是 AI 决策逻辑，98.4% 是权限网关、上下文管理、工具路由、错误恢复等确定性基建。因此本轮对标重点是补齐工程基建，而非替换模型。以下八阶段以 `scripts/run_tests.sh` 全量回归为门禁（终态 488 passed / 3 skipped），全部新增能力默认可配置、以纯增量方式接入。新增依赖经 `scripts/dependencies.py add` 安装：`tiktoken`、`tree-sitter`、`tree-sitter-language-pack`、`networkx`，已写入 `pyproject.toml` 并刷新 lock。
+
+### 01 精确 token 计量与提示动静分层（已接入）
+
+- `infrastructure/tokenizer.py` 用 tiktoken 对已知 encoding 精确计数，未知模型（含本地 Ollama）回退到带 `exact=False` 标记的字节估算，绝不冒充账单。`runtime/inference.py` 的 `normalized_usage`/`estimated_input` 改用该计数，provider 自报用量仍优先；`tokenizer.enabled` 可关闭回退到旧估算。
+- `domain/prompt_layers.py` 显式区分静态前缀（基础提示 + 排序后的工具 schema + 仓库地图 + skill tier-1）与 append-only 动态尾部，提供 `prefix_fingerprint` 供缓存观测。
+- **Parity 缺口**：未改动 provider 侧缓存 API 调用（Ollama 前缀缓存、OpenAI prompt cache 由服务端自动处理）；本模块只保证前缀字节稳定并提供指纹，未实测真实命中率收益。
+
+### 02 Repo Map（已接入，作为 `repo_map` 工具）
+
+- `domain/repo_map.py` 实现框架无关的 tree-sitter 符号抽象与个性化 PageRank（焦点文件/显著标识符加权、阻尼 0.85）、token 预算内二分式渲染；`infrastructure/repo_map.py` 解析源码（tree-sitter + grammar，缺失时正则回退）；`application/repo_map.py` 提供 auto/always/files/manual 刷新与内容寻址缓存。
+- 已注册为只读核心工具 `repo_map`，输出排序后的签名地图（不含实现体），供模型先定位再 `read_files` 定点展开。对本仓库 top-20 能命中核心符号。
+- **Parity 缺口**：PageRank 为自实现简化版，未用 networkx 的 identifier 级图；多语言 grammar 依赖 `tree-sitter-language-pack` 的可用性，缺失时退化为 Python 友好的正则抽取；缓存仅内存态，未持久化到磁盘。Aider 报告的 70.3% 文件命中率为其整体栈数据，未在本项目做消融测量。
+
+### 03 三段式渐进披露 + LSP（已接入）
+
+- `PROJECT_PROMPT` 改为 LOCATE → EXPAND → STOP 三段协议，要求浅层枚举、批量定点读取、证据足够即停、禁止重复相同参数调用。`list_files`/`search_files`/`shallow_files` 的截断结果新增 `guidance` 字段，引导转向搜索而非扩大枚举。
+- `search_context()` 命中片段从 coding 门控中解耦，由 `workspace.search_context_enabled` 控制；符号级问题继续走既有 `code_navigation`（LSP）。
+- **取舍**：未改 `DirectoryListArgs.recursive` 默认值——coding harness 的递归超时浅层回退机制依赖默认 `True`，改默认值会破坏既有契约，故以提示协议 + guidance 实现浅层优先。
+
+### 04 上下文治理（已接入证据账本，缓存指标为领域层）
+
+- `domain/evidence_ledger.py` 在压缩时保留 path:line、命令退出码、命中数等紧凑证据；`runtime/context.py` 新增 `micro_compact()`，在整轮归档前优先用证据账本替换冗长工具输出（保留工具消息槽位以维持 tool_call 配对），原文仍留在 `context_archives`。
+- `domain/cache_metrics.py` 提供缓存命中率与 8 类失效原因 taxonomy 的纯逻辑模块。
+- **Parity 缺口**：micro-compact 已接入 `ContextProjector`；collapse / context reset 两层仍依赖既有整轮压缩；缓存指标为领域模块，尚未在运行时埋点写入 telemetry 事件。
+
+### 05 循环检测与优雅收尾（已接入，直接修复 budget_exhausted 事故）
+
+- `runtime/loops.py` 统一三类检测：连续重复工具批次、list_files 路径振荡、单轮读饱和；支持 dict 与 LangChain 消息两种格式。检测为连续判定，容忍"失败后修正重试"这类合理行为。
+- `runtime/standard.py` 的 `_model()` 在预算守卫前检测循环信号或 85% 预算临界，改走 `_finalize()`：一次无工具的受限调用产出最终答案并以 `status=completed` 返回，桌面不再显示"有输入未正常完成"。集成测试覆盖重复 list_files 循环收敛为 completed。
+- **Parity 缺口**：Standard 的收尾为通用 Markdown 文本，未采用 coding 引擎的 JSON 报告 schema；收尾仍消耗一次模型调用，极端情况下受 `max_model_calls` 约束。
+
+### 06 子 Agent 编排（部分接入）
+
+- `domain/orchestration.py` 定义 fork/teammate/worktree 三模式契约、研究摘要回传 schema（files/findings/limitations，带字符与文件数上限）与执行者/检查者分离的对抗验证计划。`delegate_task` 新增可选 `mode` 参数（默认 fork 语义，向后兼容），工具提示引导 20+ 文件探索委派 research 子 Agent 且只回传摘要。
+- **Parity 缺口**：三模式为契约层 + 参数层接入；worktree 模式的 git 工作树隔离、teammate 的文件通信车道、对抗验证的自动二次检查尚未在委派执行链中完整编排（既有 `background`/`isolate` 独立预算与 worktree 基础设施可用，但未与新契约贯通）。研究摘要 schema 为约束定义，未强制子 Agent 输出解析校验。
+
+### 07 Hooks / Skills 分层 / Plan Mode（已实现为服务与领域层）
+
+- `domain/hooks.py` + `application/hooks.py` 提供 PreToolUse/PostToolUse/PreModel/PostModel/PreCompact/Stop 事件注册表与 fail-closed 决策（`hooks.enabled` 默认关闭）。
+- `infrastructure/knowledge.py` 新增 `render_prompt_layered`/`skill_tier1`/`render_skill_tier2`：tier-1 元数据常驻、tier-2 激活时加载，减少前缀 churn（不改动旧 `render_prompt`）。
+- `domain/plan.py` 定义只读规划契约：Plan 步骤/风险/验证/证据的 Markdown 渲染与稳定 digest，只读工具集合明确。
+- **Parity 缺口**：HookBus 为独立服务，尚未接入 ToolGateway 的实际派发路径（需 operator 注册 handler 才生效）；Plan Mode 为领域契约，未暴露为会话模式或 HTTP 端点；skill tier-2 的动态激活未接到模型工具调用。
+
+### 08 记忆与回滚（已实现为服务与领域层）
+
+- `runtime/state.py` 把一轮运行的状态（step/tool_count/turn_count/auto-compact 跟踪/收尾标记/缓存前缀/待处理中断）升格为显式 `RuntimeState` 对象，可从图状态重建。
+- `application/rewind.py` 提供文件级内容寻址快照与 rewind（原子写恢复），拒绝越界路径与未知收集；快照数受限，只恢复已确认写入的文件，不触碰 unknown effect。`domain/session_memory.py` 从事件账本只读派生结构化会话记忆（状态/文件/错误/修正/工作日志），无证据的章节留空。
+- **Parity 缺口**：RuntimeState 为显式对象但未替换 LangGraph 图状态作为唯一真相源；RewindLedger 为内存态、未持久化，未绑定 admission 的实际写入路径自动采集；会话记忆派生未写入会话状态或暴露端点。
+
+### 总体边界
+
+- 全程未改版本号以外的既有 API 契约；版本号按用户要求升至 v1.2.0，已同步 `pyproject.toml`、`__init__.py`、`desktop/package.json`、`package-lock.json`（顶层与 `packages[""]`）、`desktop/README.md` 与四份文档标题，并重新 `npm run build`。第三方依赖 `cross-dirname` 仍为 0.1.0，未做全局替换。
+- 新增行为均可用 `[repo_map]/[tokenizer]/[loops]/[finalization]/[context_governance]/[hooks]/[plan_mode]/[rewind]/[skills_runtime]` 配置段控制；离线测试与真实模型无关，收益类指标（缓存命中、repo map 命中率）需以本机 `qwen3.5:9b` 实测，不把厂商自评数字当作本项目结论。
+- 未做：云端异步 Agent、A2A、真正的 `/responses/compact` 加密记忆、多模型智能路由、Hook 沙箱隔离、worktree 自动编排。这些为明确的 parity 缺口而非隐含能力。
+
+## v1.2.0 执行链贯通（06/07/08 从服务层接入运行时）
+
+上一节记录的 06/07/08 以领域契约与服务层为主。本轮把三项贯通到实际执行链，新增 10 项测试（终态 498 passed / 3 skipped），ruff 全绿。新增行为默认关闭或以可选参数启用，既有结果形态不变。
+
+### 06 子 Agent 编排贯通
+
+- `domain/orchestration.py` 新增 `parse_research_summary`（有界 JSON 摘要解析）、`parse_checker_verdict`、`mode_prompt_suffix`、`should_verify`。`DelegateTaskArgs` 增加 `mode`（fork/teammate/worktree）与 `verify` 两个可选字段，默认与旧行为一致。
+- `runtime/deep.py` 在委派分支解析 mode 并校验 worktree 的受管 coding 约束；模式后缀（研究摘要契约、teammate 文件通信、worktree 隔离说明）注入子 Agent 冻结提示。返回路径新增 `_apply_return_contract`：`orchestration.strict_summaries` 开启时研究类结果必须匹配有界摘要契约，`orchestration.verification_enabled` + `verify=true` 时对 coding 结果附加独立 checker 提示（仅数据，不额外消耗模型调用）。
+- **Parity 缺口**：worktree 模式当前复用受管任务副本并注入隔离说明，未逐字映射到 `TaskWorkspaces` 的 git worktree 布局；对抗验证只产出 checker 提示，未自动派发第二个模型执行判定；研究摘要严格校验为 opt-in。
+
+### 07 扩展机制贯通
+
+- `application/tools.py` 的 `ToolGateway` 新增 `set_hook_bus`，`execute()` 在工具边界派发 PreToolUse（deny→`hook_denied`，fail-closed）与 PostToolUse（只读审计注解）。`bootstrap.py` 的 `ProfileApplication` 持有 `HookBus`、暴露 `register_hook`，并在 runtime 构造时注入，处理器由 operator 运行时注册、默认关闭。
+- `domain/plan.py` 的规划契约暴露为 HTTP：`POST /profiles/{id}/plans` 渲染可审查的 Markdown 计划与稳定 digest（纯计算、零副作用），`GET /profiles/{id}/plan/tools` 返回只读规划工具集。
+- Skills 仍保留 `render_prompt_layered`/`skill_tier1`/`render_skill_tier2` 领域实现与测试（现有 `render_prompt` 为兼容未改成延迟加载）。
+- **Parity 缺口**：HookBus 只接了工具边界，PreModel/Stop/PreCompact 未派发；Plan 端点是纯渲染，未绑定会话的只读探索执行；skill tier-2 未接到模型主动激活。
+
+### 08 记忆与回滚贯通
+
+- `runtime/standard.py` 持有显式 `RuntimeState`：`_should_finalize` 的触发原因（预算比例 / 调用上限 / 循环类型）与 step/tool_count 写入该对象，投影后记录静态前缀指纹供缓存健康观测，`runtime_snapshot()` 暴露审计视图。图状态字段保持不变，兼容 replay。
+- `application/rewind.py` 的 `RewindLedger` 新增 `save()`/`load()`，快照以 base64 落到 `state_root/rewind/rewind.json`，支持进程重启后恢复。`ToolGateway` 在已批准写操作执行前对 write/edit/apply_patch 自动 capture（bash 因目标不可静态判定而排除），capture 失败不影响写入。`ProfileApplication` 暴露 `rewind()`/`rewind_history()`，`bootstrap` 构造并注入账本。
+- `domain/session_memory.py` 的派生记忆通过 `GET /profiles/{id}/sessions/{sid}/memory` 暴露，只读、无证据章节留空。
+- **Parity 缺口**：RuntimeState 未替换图状态为唯一真相源，仅为显式观测/审计层；rewind 快照仍为全量字节（大文件成本），未做增量差分；会话记忆未写入会话状态或参与下一轮提示。
+
+### 本轮边界
+
+- 版本号保持 v1.2.0（本轮为贯通增强，未再做版本升级）。测试基线由 488 升至 498 passed / 3 skipped。
+- 新增配置键在 `orchestration`（strict_summaries / verification_enabled）；hooks/plan/rewind 沿用既有配置段。所有新行为默认关闭或需显式参数，不改变既有结果形态与工具清单。
+- 未做：Hook 的 PreModel/Stop 派发、对抗验证自动二次模型检查、plan 只读探索执行闭环、RuntimeState 完全替代图状态、rewind 增量差分——均为明确的 parity 缺口。

@@ -35,6 +35,13 @@ from deep_harness.application.workspace import (
 )
 from deep_harness.domain.identity import fingerprint
 from deep_harness.domain.models import DomainError, ToolCall
+from deep_harness.domain.orchestration import (
+    adversarial_plan,
+    mode_prompt_suffix,
+    parse_research_summary,
+    resolve_mode,
+    should_verify,
+)
 from deep_harness.infrastructure import schema as s
 from deep_harness.infrastructure.branches import BranchLedger
 from deep_harness.infrastructure.coding_workspace import CodingWorkspace
@@ -64,7 +71,7 @@ from deep_harness.runtime.harnesses import coding_report_body, parse_report
 from deep_harness.runtime.images import user_message
 from deep_harness.runtime.inference import normalized_usage
 from deep_harness.runtime.models import LangChainModel, to_langchain
-from deep_harness.server_config import number
+from deep_harness.server_config import number, setting
 
 
 class HarnessRuntime:
@@ -267,6 +274,8 @@ class HarnessRuntime:
                 arguments.pop("share_images", None)
             if original == "delegate_task" and arguments.get("isolate") is None:
                 arguments.pop("isolate", None)
+            if original == "delegate_task" and arguments.get("mode") is None:
+                arguments.pop("mode", None)
             raw_id = (
                 runtime.tool_call_id or fingerprint({"name": original, "arguments": arguments})[:32]
             )
@@ -284,7 +293,15 @@ class HarnessRuntime:
                 if existing is not None:
                     return existing
                 if original == "delegate_task":
+                    try:
+                        mode = resolve_mode(arguments.get("mode"))
+                    except ValueError as exc:
+                        raise DomainError("delegation_mode", str(exc)) from exc
                     isolated = bool(arguments.get("isolate"))
+                    if mode.isolated_worktree and arguments["kind"] != "coding":
+                        raise DomainError(
+                            "delegation_mode", "Worktree mode requires a coding specialist"
+                        )
                     if isolated and (
                         not self.scope.task_workspace or arguments["kind"] != "coding"
                         or arguments.get("background")
@@ -457,7 +474,11 @@ class HarnessRuntime:
                 task = await manager.prepare(delegation["id"], "copy")
             isolated = TaskDelivery(manager, task)
             child_scope = manager.scope_for(task)
+        mode = resolve_mode(call.arguments.get("mode"))
         guide = specialist_guide(kind)
+        suffix = mode_prompt_suffix(mode, kind=kind)
+        if suffix:
+            guide = f"{guide}\n\n{suffix}"
         if kind == "coding":
             allowed = CODING_TOOLS
         elif self.session.harness == "coding":
@@ -510,7 +531,9 @@ class HarnessRuntime:
             )
         if checkpoint.values and not checkpoint.next:
             result = checkpoint.values["messages"][-1].content
-            result = await self.specialist_result(review, isolated, result)
+            result = await self.specialist_result(
+                review, isolated, result, kind=kind, mode=mode, arguments=call.arguments
+            )
             await self.delegations.finish(self.claim, delegation["id"], result)
             return result
         task_text = call.arguments["task"]
@@ -540,11 +563,16 @@ class HarnessRuntime:
                 })
             else:
                 interrupt({"generation": self.claim.admission.generation, "job_pause": True})
-        answer = await self.specialist_result(review, isolated, result["messages"][-1].content)
+        answer = await self.specialist_result(
+            review, isolated, result["messages"][-1].content,
+            kind=kind, mode=mode, arguments=call.arguments,
+        )
         await self.delegations.finish(self.claim, delegation["id"], answer)
         return answer
 
-    async def specialist_result(self, review, isolated, answer):
+    async def specialist_result(
+        self, review, isolated, answer, *, kind=None, mode=None, arguments=None
+    ):
         if isolated is not None:
             proposal = await asyncio.to_thread(isolated.merge_proposal)
             return json.dumps(
@@ -555,7 +583,7 @@ class HarnessRuntime:
                 ensure_ascii=False,
             )
         if review is None:
-            return answer
+            return self._apply_return_contract(answer, kind=kind, mode=mode, arguments=arguments)
         current = await asyncio.to_thread(self.coding_workspace.revision)
         revision = review["revision"]
         status = "unavailable" if not revision or not current else (
@@ -564,6 +592,36 @@ class HarnessRuntime:
         return json.dumps(
             {"status": status, "revision": revision, "findings": answer}, ensure_ascii=False
         )
+
+    def _apply_return_contract(self, answer, *, kind, mode, arguments=None):
+        """Apply the orchestration return contract without changing default output.
+
+        Strict summary validation is opt-in so existing free-form research results
+        keep their shape. Adversarial verification is opt-in and attaches a checker
+        plan (never a verdict) as data, so no extra model call or budget is spent.
+        """
+        arguments = arguments or {}
+        payload = None
+        if kind == "research" and setting("orchestration.strict_summaries"):
+            summary = parse_research_summary(answer)
+            if summary is None:
+                raise DomainError(
+                    "research_summary_invalid",
+                    "Research specialist must return the bounded JSON summary contract",
+                )
+            payload = {"summary": json.loads(summary.render())}
+        verify_requested = bool(arguments.get("verify"))
+        if (
+            kind == "coding"
+            and should_verify(mode, kind=kind, verify=verify_requested)
+            and setting("orchestration.verification_enabled")
+        ):
+            plan = adversarial_plan(arguments.get("task", ""), arguments.get("task", ""))
+            payload = payload or {"result": answer}
+            payload["verification"] = {"checker_prompt": plan.checker_prompt(answer)}
+        if payload is not None:
+            return json.dumps(payload, ensure_ascii=False)
+        return answer
 
     async def _approval(self, call):
         key = f"{self.claim.admission.id}:{call.id}"

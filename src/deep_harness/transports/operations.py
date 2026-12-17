@@ -82,6 +82,11 @@ def operations_router(host, authenticate=None, *, versioned=False, knowledge_onl
         app = await host.application(profile_id)
         return await app.deliver(session_id)
 
+    @lifecycle.get(root + "/sessions/{session_id}/admissions/{admission_id}/trace")
+    async def admission_trace(profile_id: str, session_id: str, admission_id: str):
+        app = await host.application(profile_id)
+        return await app.trace(session_id, admission_id)
+
     @legacy.get(root + "/sessions/{session_id}/task-control")
     async def task_state(profile_id: str, session_id: str):
         app = await host.application(profile_id)

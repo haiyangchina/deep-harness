@@ -19,7 +19,9 @@ from deep_harness.runtime.approval_checkpoint import (
 from deep_harness.runtime.context import ContextProjector
 from deep_harness.runtime.images import user_message
 from deep_harness.runtime.inference import Inference, usage_totals
-from deep_harness.server_config import number
+from deep_harness.runtime.loops import detect_loops
+from deep_harness.runtime.state import RuntimeState
+from deep_harness.server_config import number, setting
 
 
 def append_unique(current: list[dict], incoming: list[dict]) -> list[dict]:
@@ -41,6 +43,7 @@ class State(TypedDict):
     admission_id: str
     step: int
     tool_count: int
+    finalizing: bool
 
 
 class StandardRuntime:
@@ -74,6 +77,7 @@ class StandardRuntime:
         self.limits = limits
         self.model_lock = model_lock
         self.pause_probe = pause_probe
+        self.runtime_state = RuntimeState()
         self.tool_specs = tool_definitions(
             session.tools, mcp_bindings
         )
@@ -102,11 +106,82 @@ class StandardRuntime:
             "recursion_limit": 2 * limits.max_model_calls + 4,
         }
 
+    def _should_finalize(self, state: State, totals: dict) -> bool:
+        """Decide whether to stop exploring and produce a bounded final answer.
+
+        The decision and its reason live on the explicit RuntimeState so the
+        finalization path is auditable rather than a bare boolean in graph state.
+        """
+        if not bool(setting("finalization.enabled")) or state.get("finalizing"):
+            return False
+        if not totals.get("model_calls"):
+            return False
+        ratio = float(number("finalization.budget_ratio"))
+        reason = None
+        if totals["total_tokens"] >= self.limits.max_run_tokens * ratio:
+            reason = "budget_ratio"
+        elif totals["model_calls"] >= self.limits.max_model_calls - 1:
+            reason = "model_call_limit"
+        elif bool(setting("loops.enabled")):
+            signal = detect_loops(
+                state["messages"],
+                repeated_threshold=int(number("loops.repeated_batch_threshold")),
+                oscillation_threshold=int(number("loops.path_oscillation_threshold")),
+            )
+            if signal is not None:
+                reason = f"loop:{signal.kind}"
+        if reason is None:
+            return False
+        self.runtime_state.mark_finalizing(reason)
+        self.runtime_state.step = state["step"]
+        self.runtime_state.tool_count = state.get("tool_count", 0)
+        return True
+
+    async def _finalize(self, state: State, key: str) -> dict:
+        """One bounded, tool-free model call that summarizes gathered evidence."""
+        final_messages = [
+            *state["messages"],
+            {
+                "id": f"{self.claim.admission.id}:finalize-note",
+                "role": "user",
+                "content": (
+                    "Stop exploring now. Tools are unavailable for this final turn. "
+                    "Answer using only evidence already gathered, cite path:line where known, "
+                    "and explicitly note anything you could not confirm. "
+                    "Reply in the user's language."
+                ),
+            },
+        ]
+        from types import SimpleNamespace
+
+        runtime = SimpleNamespace(
+            store=self.store,
+            session=SimpleNamespace(
+                id=self.session.id, prompt=self.session.prompt, tools=()
+            ),
+            claim=self.claim,
+            model=self.model,
+            artifacts=self.artifacts,
+            executions=self.executions,
+            limits=self.limits,
+        )
+        response = await Inference(runtime).invoke(
+            f"{key}:final", final_messages, enforce_budget=False
+        )
+        response = {
+            **response, "id": f"{key}:final", "role": "assistant",
+            "content": response.get("content", ""),
+        }
+        return {"messages": [response], "step": state["step"] + 1, "finalizing": True}
+
     async def _model(self, state: State) -> dict:
         await pause_at_boundary(self.pause_probe, self.claim.admission.generation)
         if state["step"] >= self.limits.max_model_calls:
             raise DomainError("budget_exhausted", "Model call limit reached")
         key = f"{state['admission_id']}:model:{state['step']}"
+        early_totals = await usage_totals(self.store, self.session.id, self.claim.admission.id)
+        if self._should_finalize(state, early_totals):
+            return await self._finalize(state, key)
         projected = await self.context.project(
             self.claim,
             self.session.prompt,
@@ -114,6 +189,11 @@ class StandardRuntime:
             state["messages"],
             max_context_bytes=getattr(self.model, "context_budget_bytes", None),
         )
+        # Track the stable prompt prefix as first-class runtime state. Dynamic
+        # tool results are appended after this prefix, so its fingerprint is a
+        # cache-health signal rather than a hash of the whole conversation.
+        prefix = fingerprint({"prompt": self.session.prompt, "tools": self.tool_specs})
+        self.runtime_state.observe_prefix(prefix)
         digest = fingerprint(
             {
                 "prompt": self.session.prompt,
@@ -134,7 +214,13 @@ class StandardRuntime:
             raise DomainError("budget_exhausted", "Per-run token budget exceeded by model output")
         return {"messages": [response], "step": state["step"] + 1}
 
+    def runtime_snapshot(self) -> dict:
+        """Expose the explicit runtime state for audit and tests."""
+        return self.runtime_state.as_dict()
+
     def _next(self, state: State):
+        if state.get("finalizing"):
+            return END
         return "tools" if state["messages"][-1].get("tool_calls") else END
 
     async def _approval(self, call: ToolCall) -> bool:
@@ -246,6 +332,7 @@ class StandardRuntime:
                 "admission_id": self.claim.admission.id,
                 "step": 0,
                 "tool_count": 0,
+                "finalizing": False,
             }
         result = await self.graph.ainvoke(value, config=self.config, durability="sync")
         if result.get("__interrupt__"):

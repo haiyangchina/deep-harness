@@ -11,6 +11,7 @@ from deep_harness.application.capabilities import HARNESSES
 from deep_harness.application.config import (
     load_execution_settings,
     load_model_settings,
+    load_telemetry_settings,
     load_web_settings,
 )
 from deep_harness.bootstrap import ProjectHost
@@ -205,6 +206,7 @@ def parser():
 def build_host(args):
     execution_limits = load_execution_settings(args.config)
     web_settings = load_web_settings(args.config)
+    telemetry_settings = load_telemetry_settings(args.config)
     recover_queued = args.command in {"chat", "repl", "serve", "approve"}
     settings = load_model_settings(
         args.config,
@@ -231,6 +233,7 @@ def build_host(args):
         execution_limits=execution_limits,
         web_settings=web_settings,
         upload_limit=MAX_IMAGE_BYTES,
+        telemetry_settings=telemetry_settings,
     )
 
 

@@ -59,8 +59,8 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
     CapabilitySpec(
         key="file_read",
         label="文件读取与检索",
-        description="读取工作区文件、递归列出目录、按字面文本搜索符号。",
-        tools=("read", "list_files", "search_files"),
+        description="读取工作区文件、递归列出目录、按字面文本搜索符号、生成仓库符号地图。",
+        tools=("read", "list_files", "search_files", "repo_map"),
         tier="core",
         risk="read",
         approval_hint="工作区内只读访问免批准；工作区外与敏感路径按批准模式处理。",

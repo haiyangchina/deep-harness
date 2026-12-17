@@ -10,13 +10,14 @@ from urllib.parse import unquote
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from deep_harness.application.capabilities import manifest
 from deep_harness.application.jobs import CreateJob, JobBudget
 from deep_harness.application.workspace import PROJECT_PROMPT
 from deep_harness.domain.images import MAX_IMAGES
 from deep_harness.domain.models import DomainError, Harness, WorkspaceMode
+from deep_harness.domain.plan import PLAN_MODE_READ_TOOLS, Plan, PlanStep, is_plan_read_tool
 from deep_harness.runtime.inference import usage_totals
 from deep_harness.server_config import number
 from deep_harness.transports.events import stream_events
@@ -36,6 +37,21 @@ class CreateSession(RequestModel):
     risk_acknowledged: bool = False
     workspace_mode: WorkspaceMode | None = None
     verification_command: str | None = Field(default=None, min_length=1, max_length=4096)
+
+
+class PlanStepInput(BaseModel):
+    action: str = Field(min_length=1, max_length=1000)
+    paths: tuple[str, ...] = ()
+    rationale: str = Field(default="", max_length=2000)
+
+
+class CreatePlan(RequestModel):
+    title: str = Field(min_length=1, max_length=200)
+    objective: str = Field(min_length=1, max_length=4000)
+    steps: tuple[PlanStepInput, ...] = ()
+    risks: tuple[str, ...] = ()
+    verification: tuple[str, ...] = ()
+    evidence: tuple[str, ...] = ()
 
 
 class ChangePermissions(RequestModel):
@@ -182,6 +198,49 @@ def create_api(host, token: str, *, workspace_id=None) -> FastAPI:
     async def capabilities(profile_id: str):
         """Built-in capabilities are a product contract, not a per-session toggle."""
         return manifest()
+
+    @app.get("/profiles/{profile_id}/rewind", dependencies=[Depends(authenticate)])
+    async def rewind_history(profile_id: str):
+        service = await host.application(profile_id)
+        return {"snapshots": service.rewind_history()}
+
+    @app.post(
+        "/profiles/{profile_id}/rewind/{admission_id}", dependencies=[Depends(authenticate)]
+    )
+    async def rewind_admission(profile_id: str, admission_id: str):
+        service = await host.application(profile_id)
+        return {"restored": service.rewind(admission_id)}
+
+    @app.get(
+        "/profiles/{profile_id}/sessions/{session_id}/memory",
+        dependencies=[Depends(authenticate)],
+    )
+    async def session_memory(profile_id: str, session_id: str):
+        service = await host.application(profile_id)
+        return {"memory": await service.session_memory(session_id)}
+
+    @app.get("/profiles/{profile_id}/plan/tools", dependencies=[Depends(authenticate)])
+    async def plan_tools(profile_id: str):
+        """Read-only tool set permitted while planning."""
+        await host.application(profile_id)
+        return {"tools": sorted(tool for tool in PLAN_MODE_READ_TOOLS if is_plan_read_tool(tool))}
+
+    @app.post("/profiles/{profile_id}/plans", dependencies=[Depends(authenticate)])
+    async def create_plan(profile_id: str, body: CreatePlan):
+        """Render a reviewable plan; this endpoint never mutates the workspace."""
+        await host.application(profile_id)
+        plan = Plan(
+            title=body.title,
+            objective=body.objective,
+            steps=[
+                PlanStep(action=step.action, paths=tuple(step.paths), rationale=step.rationale)
+                for step in body.steps
+            ],
+            risks=list(body.risks),
+            verification=list(body.verification),
+            evidence=list(body.evidence),
+        )
+        return {"digest": plan.digest, "plan": plan.render()}
 
     @app.post("/profiles/{profile_id}/sessions", dependencies=[Depends(authenticate)])
     async def create(profile_id: str, body: CreateSession):
@@ -371,6 +430,17 @@ def create_api(host, token: str, *, workspace_id=None) -> FastAPI:
             await service.submit(
                 session_id, body.submission_id, body.text, image_ids=body.image_ids
             )
+        )
+
+    @app.post(
+        "/profiles/{profile_id}/sessions/{session_id}/steer",
+        status_code=202,
+        dependencies=[Depends(authenticate)],
+    )
+    async def steer(profile_id: str, session_id: str, body: SubmitInput):
+        service = await host.application(profile_id)
+        return asdict(
+            await service.steer(session_id, body.submission_id, body.text)
         )
 
     @app.post(
