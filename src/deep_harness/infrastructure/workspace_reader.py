@@ -10,6 +10,7 @@ from deep_harness.application.workspace import (
     DirectoryListArgs,
     SearchFilesArgs,
     list_files,
+    search_context,
     search_files,
 )
 from deep_harness.domain.models import DomainError, ProfileScope
@@ -31,7 +32,12 @@ def main():
     }[request["name"]]
     try:
         arguments = validator.model_validate(request["arguments"])
-        result = {"value": gateway._read_local(operation, arguments)}
+        value = gateway._read_local(operation, arguments)
+        if request["name"] == "search_files" and request.get("include_context"):
+            value["context"] = search_context(
+                arguments, value["matches"], gateway.path, gateway._candidate_for(arguments.path),
+            )
+        result = {"value": value}
     except (DomainError, OSError, UnicodeError) as exc:
         result = {
             "error": exc.code if isinstance(exc, DomainError) else type(exc).__name__,

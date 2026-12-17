@@ -8,7 +8,7 @@ import os
 import shutil
 import subprocess
 from itertools import islice
-from pathlib import Path
+from pathlib import Path, PurePath
 from time import perf_counter
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -46,7 +46,8 @@ PROJECT_PROMPT = (
     "not the entire file: read all needed ranges before rewriting it. Use granted tools "
     "directly; the host applies the operator's approval policy to every command. "
     "Use bash for tests, builds and git operations, and native file tools for exploration "
-    "when granted; report only tests actually run. "
+    "when granted. Preserve documented behavior and test edge cases from the request. "
+    "A passing focused check covers only the cases it runs. Report only tests actually run. "
     "For questions needing current external information, prefer web_research: it returns a "
     "bounded, cited evidence pack in one call. Use web_search for a narrow lookup and "
     "web_fetch/web_extract to read specific pages found in evidence. Preserve entity names, "
@@ -156,8 +157,8 @@ class ProjectInstructionsArgs(BaseModel):
     path: str = Field(min_length=1, max_length=4096)
 
 
-def project_instructions(arguments, workspace, workspace_path):
-    target = workspace_path(arguments.path)
+def instruction_paths(path, workspace, workspace_path):
+    target = workspace_path(path)
     if not target.is_relative_to(workspace):
         raise DomainError("path_denied", "Project instructions require a workspace path")
     directory = target if target.is_dir() else target.parent
@@ -165,9 +166,6 @@ def project_instructions(arguments, workspace, workspace_path):
     while directory != workspace:
         directory = directory.parent
         parents.append(directory)
-    files = []
-    remaining = 24_000
-    incomplete = False
     for parent in reversed(parents):
         path = parent / "AGENTS.md"
         if not path.is_file():
@@ -177,8 +175,23 @@ def project_instructions(arguments, workspace, workspace_path):
             raise DomainError(
                 "path_denied", "Project instruction files must stay in their directory"
             )
+        yield path
+
+
+def instruction_version(info):
+    return fingerprint((info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino))
+
+
+def project_instructions(arguments, workspace, workspace_path):
+    files = []
+    remaining = 24_000
+    incomplete = False
+    for path in instruction_paths(arguments.path, workspace, workspace_path):
+        before = path.stat()
         with path.open("rb") as stream:
             data = stream.read(remaining + 1)
+        if instruction_version(path.stat()) != instruction_version(before):
+            raise DomainError("file_conflict", "Project instructions changed while reading")
         if len(data) > remaining:
             incomplete = True
             break
@@ -187,7 +200,12 @@ def project_instructions(arguments, workspace, workspace_path):
         except UnicodeDecodeError as exc:
             raise DomainError("text_encoding", "Project instructions must be UTF-8") from exc
         files.append(
-            {"path": name, "scope": parent.relative_to(workspace).as_posix(), "text": text}
+            {
+                "path": path.relative_to(workspace).as_posix(),
+                "scope": path.parent.relative_to(workspace).as_posix(),
+                "version": instruction_version(before),
+                "text": text,
+            }
         )
         remaining -= len(data)
     return {"files": files, "incomplete": incomplete}
@@ -466,3 +484,41 @@ def search_files(arguments, workspace_path, candidate_path=None):
             output_size += size
             matches.append({"path": path, "line": line_number, "text": text})
     return page()
+
+
+def search_context(arguments, matches, workspace_path, candidate_path):
+    """Read bounded context for a few relevant hits without changing the search cursor."""
+    hint = arguments.query.casefold()
+    ranked = sorted(matches, key=lambda row: (
+        PurePath(row["path"]).stem.casefold() != hint,
+        not row["text"].lstrip().startswith(("def ", "class ", "function ", "export ")),
+        len(PurePath(row["path"]).parts),
+    ))
+    excerpts = []
+    seen = set()
+
+    def resolve(path):
+        return workspace_path(path) if path == "." else candidate_path(path)
+
+    for match in ranked:
+        path = match["path"]
+        if path in seen:
+            continue
+        if len(seen) == 8:
+            break
+        seen.add(path)
+        start = max(1, match["line"] - 2)
+        try:
+            value = read_file_evidence(
+                ReadArgs(path=path, offset=start, limit=5),
+                resolve, candidate_path, output_chars=1000,
+            )
+        except (DomainError, OSError, UnicodeError):
+            continue
+        if value.get("sha256") and value.get("first_line", 0) <= match["line"] <= (
+            value.get("last_line") or 0
+        ) and arguments.query in value.get("content", ""):
+            excerpts.append({"path": path, **value})
+        if len(excerpts) == 3:
+            break
+    return excerpts

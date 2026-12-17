@@ -1,5 +1,7 @@
 """Receipts for model responses, effects and human decisions."""
 
+from time import time
+
 from sqlalchemy import func, insert, select, update
 
 from deep_harness.domain.models import DomainError, ExecutionClaim
@@ -454,6 +456,9 @@ class ReceiptLedger:
                 conn,
                 session_id,
                 "interaction.resolved",
-                {"id": key, "decision": decision},
+                {
+                    "id": key, "decision": decision, "admission_id": row["admission_id"],
+                    "at": time(),
+                },
             )
             return row["admission_id"]

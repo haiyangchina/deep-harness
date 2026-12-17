@@ -41,6 +41,8 @@ def parser():
         "--image", action="append", type=Path, default=[], help="Attach a PNG or JPEG (repeatable)"
     )
     chat.add_argument("--session", help="Continue an existing session")
+    chat.add_argument("--focus", type=Path, help="Active editor file within the workspace")
+    chat.add_argument("--focus-line", type=int, help="One-based active editor line")
     chat.add_argument("--harness", choices=list(HARNESSES))
     chat.add_argument("--workspace-mode", choices=["auto", "worktree", "copy", "in_place"])
     chat.add_argument("--verify-command")
@@ -238,6 +240,19 @@ def main():
     args = command_line.parse_args()
     if args.command == "chat" and (not args.text.strip() and not args.image):
         command_line.error("chat requires text or --image")
+    if args.command == "chat":
+        if args.focus_line is not None and (args.focus is None or args.focus_line < 1):
+            command_line.error("--focus-line requires --focus and a positive line number")
+        if args.focus is not None:
+            workspace = args.workspace.resolve()
+            target = (workspace / args.focus).resolve()
+            if not target.is_relative_to(workspace) or not target.is_file():
+                command_line.error("--focus must name an existing file within the workspace")
+            location = {"path": target.relative_to(workspace).as_posix(), "line": args.focus_line}
+            args.text = (
+                f"{args.text}\n\nEditor location (use granted tools to inspect): "
+                + json.dumps(location, ensure_ascii=False)
+            )
     if args.command == "delivery" and bool(args.action) != bool(args.revision):
         command_line.error("delivery requires both --action and --revision to write files")
     if args.command == "process" and (

@@ -4,8 +4,17 @@ import { Json } from './components'
 import { $busy, $conversation, $runtime, api, perform, refreshConversation, refreshInspector, report, workspaceApi } from './state'
 import { newRequestId } from './workspace-api'
 
+const codingStages: Record<string, string> = {
+  locate: '定位', reproduce: '复现', edit: '修改', verify: '验收'
+}
+
 function eventLabel(event: { type: string; payload: unknown }): string {
-  const payload = event.payload as { tool?: unknown; elapsed_ms?: unknown; phase?: unknown; error_code?: unknown; fallback?: unknown } | null
+  const payload = event.payload as {
+    tool?: unknown; elapsed_ms?: unknown; phase?: unknown; error_code?: unknown
+    fallback?: unknown; coding_stage?: unknown
+  } | null
+  const stage = typeof payload?.coding_stage === 'string' && Object.hasOwn(codingStages, payload.coding_stage)
+    ? codingStages[payload.coding_stage] : null
   const tool = payload && typeof payload.tool === 'string' ? payload.tool : null
   if (event.type === 'workspace.waiting') return tool ? `等待项目锁 · ${tool}` : '等待项目锁'
   if (event.type === 'workspace.preparing') return '正在准备隔离工作区'
@@ -18,11 +27,13 @@ function eventLabel(event: { type: string; payload: unknown }): string {
   if (event.type === 'summary.retry_started') return '已开始重试汇总'
   if (event.type === 'model.started') return payload?.phase === 'finalizing' ? '正在汇总证据' : '正在调用模型'
   if (event.type === 'tool.started') {
-    return tool ? `正在执行工具 · ${tool}` : '正在执行工具'
+    const label = stage ? `正在${stage}` : '正在执行工具'
+    return tool ? `${label} · ${tool}` : label
   }
   if (event.type === 'tool.failed') {
     if (payload?.fallback === 'shallow') return '目录枚举超时 · 已返回浅层结果'
-    const label = payload?.error_code === 'TimeoutError' ? '工具超时' : '工具未完成'
+    const label = payload?.error_code === 'TimeoutError' ? '工具超时'
+      : payload?.coding_stage === 'verify' && payload.error_code === 'command_exit' ? '验收命令未通过' : '工具未完成'
     return tool ? `${label} · ${tool}` : label
   }
   if (event.type === 'tool.completed') {

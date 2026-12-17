@@ -62,21 +62,28 @@ def read_receipts(messages):
     }
     for message in messages:
         name = calls.get(message.get("tool_call_id"))
-        if message["role"] != "tool" or name not in {"read", "read_files"}:
+        if message["role"] != "tool" or name not in {"read", "read_files", "search_files"}:
             continue
-        try:
-            result = json.loads(message["content"])
-        except (ValueError, TypeError):
-            continue
-        if not isinstance(result, dict):
-            continue
-        rows = result.get("files", []) if name == "read_files" else [result]
-        for row in rows:
-            if isinstance(row, dict) and row.get("sha256") and row.get("path"):
-                yield message["id"], row
+        for row in read_rows(name, message["content"]):
+            yield message["id"], row
 
 
-def reading_evidence(messages):
+def read_rows(name, content):
+    try:
+        result = json.loads(content)
+    except (ValueError, TypeError):
+        return
+    if not isinstance(result, dict):
+        return
+    rows = result.get("context", []) if name == "search_files" else (
+        result.get("files", []) if name == "read_files" else [result]
+    )
+    for row in rows:
+        if isinstance(row, dict) and row.get("sha256") and row.get("path"):
+            yield row
+
+
+def reading_evidence(messages, delegated_reads=()):
     evidence = {}
     for receipt, row in read_receipts(messages):
         key = (row["path"], row.get("first_line"), row.get("last_line"))
@@ -87,6 +94,17 @@ def reading_evidence(messages):
             "sha256": row["sha256"],
             "receipt_id": receipt,
         }
+    for receipt in delegated_reads:
+        for row in read_rows(receipt["name"], receipt["result"]):
+            key = (row["path"], row.get("first_line"), row.get("last_line"))
+            evidence.setdefault(key, {
+                "path": row["path"],
+                "first_line": key[1],
+                "last_line": key[2],
+                "sha256": row["sha256"],
+                "receipt_id": receipt["id"],
+                "delegation_id": receipt["delegation_id"],
+            })
     return list(evidence.values())[-48:]
 
 

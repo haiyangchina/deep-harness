@@ -14,7 +14,7 @@ from test_atomic_tools import ScriptModel
 from deep_harness.application.atomic_files import replace_text
 from deep_harness.application.jobs import CreateJob
 from deep_harness.application.tools import ToolGateway
-from deep_harness.application.workspace import SearchFilesArgs, search_files
+from deep_harness.application.workspace import SearchFilesArgs, search_context, search_files
 from deep_harness.bootstrap import ProjectHost
 from deep_harness.domain.models import DomainError
 from deep_harness.infrastructure import schema as s
@@ -340,3 +340,114 @@ async def test_project_instructions_wait_for_approval_and_follow_ancestor_order(
         ]
     finally:
         await host.close()
+
+
+async def test_coding_markdown_answer_preserves_read_receipts_without_repair(tmp_path):
+    class MarkdownModel(ScriptModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            result = super()._generate(messages, stop, run_manager, **kwargs)
+            answer = result.generations[0].message
+            if not answer.tool_calls:
+                answer.content = "## Application entry\n\nThe configured entry is demo.main."
+            return result
+
+    (tmp_path / "entry.py").write_text("from demo import main\n", encoding="utf-8")
+    model = MarkdownModel(calls=[{"name": "read", "args": {"path": "entry.py"}}])
+    host = ProjectHost(tmp_path / "state", tmp_path, lambda _: LangChainModel(model))
+    try:
+        app = await host.application("one")
+        session = await app.create_session(
+            "create", "Use tools", ("read",), engine="deep", harness="coding",
+        )
+        admission = await app.submit(session.id, "read", "Explain the application entry")
+        await app.wait_idle()
+        result = await app.store.get_admission(admission.id, session.id)
+        report = json.loads(result.result)
+        assert report["report_status"] == "markdown"
+        assert report["summary"].endswith("demo.main.")
+        assert report["evidence"][0]["source"] == "entry.py:1-1"
+        assert report["changes"] == report["tests"] == []
+        events = await app.store.event_history(session.id)
+        assert sum(event["type"] == "model.started" for event in events) == 2
+    finally:
+        await host.close()
+
+
+async def test_coding_requires_current_scoped_instructions_before_editing(tmp_path):
+    (tmp_path / "AGENTS.md").write_text("Root rules", encoding="utf-8")
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "AGENTS.md").write_text("Package rules", encoding="utf-8")
+    model = ScriptModel(calls=[
+        {"name": "write", "args": {"path": "pkg/result.txt", "content": "too early"}},
+        {"name": "project_instructions", "args": {"path": "pkg/result.txt"}},
+        {"name": "write", "args": {"path": "pkg/result.txt", "content": "after instructions"}},
+    ])
+    host = ProjectHost(tmp_path / "state", tmp_path, lambda _: LangChainModel(model))
+    try:
+        app = await host.application("one")
+        session = await app.create_session(
+            "create", "Use tools", ("write", "project_instructions"),
+            engine="deep", harness="coding", permission_mode="full", full_access_acknowledged=True,
+        )
+        admission = await app.submit(session.id, "edit", "Create the requested file")
+        await app.wait_idle()
+        result = await app.store.get_admission(admission.id, session.id)
+        assert result.status == "completed"
+        history = await app.store.history(session.id, admission_id=admission.id)
+        tool_results = [row["content"] for row in history if row["role"] == "tool"]
+        assert tool_results[0].startswith("Tool refused [project_instructions_required]")
+        assert [row["path"] for row in json.loads(tool_results[1])["files"]] == [
+            "AGENTS.md", "pkg/AGENTS.md",
+        ]
+        assert (tmp_path / "pkg" / "result.txt").read_text() == "after instructions"
+
+    finally:
+        await host.close()
+
+
+def test_editor_focus_reaches_cli_without_reading_outside_workspace(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "entry.py").write_text("value = 1", encoding="utf-8")
+    outside = tmp_path / "outside.py"
+    outside.write_text("outside", encoding="utf-8")
+    command = [
+        sys.executable, "-m", "deep_harness.cli", "--state-dir", str(tmp_path / "state"),
+        "--workspace", str(project), "--provider", "diagnostic", "chat", "Explain this",
+    ]
+    focused = subprocess.run(
+        [*command, "--focus", str(project / "entry.py"), "--focus-line", "1"],
+        capture_output=True, encoding="utf-8", timeout=30,
+    )
+    assert focused.returncode == 0, focused.stderr
+    assert '"path": "entry.py", "line": 1' in json.loads(focused.stdout)["text"]
+    rejected = subprocess.run(
+        [*command, "--focus", str(outside)], capture_output=True, encoding="utf-8", timeout=30,
+    )
+    assert rejected.returncode == 2
+    assert "existing file within the workspace" in rejected.stderr
+
+
+def test_search_context_ranks_symbol_and_restricts_candidates(tmp_path):
+    folder = tmp_path / "src"
+    folder.mkdir()
+    (folder / "consumer.py").write_text("from needle import needle\n", encoding="utf-8")
+    (folder / "needle.py").write_text("def needle():\n    return 5\n", encoding="utf-8")
+    (tmp_path / "outside.py").write_text("def needle(): pass\n", encoding="utf-8")
+
+    def workspace(path):
+        return tmp_path / path
+
+    def candidate(path):
+        resolved = workspace(path)
+        if not resolved.is_relative_to(folder):
+            raise DomainError("path_denied", "Outside scoped search")
+        return resolved
+
+    args = SearchFilesArgs(path="src", query="needle")
+    search = search_files(args, workspace, candidate)
+    assert [row["path"] for row in search["matches"]] == ["src/consumer.py", "src/needle.py"]
+    context = search_context(args, search["matches"], workspace, candidate)
+    assert [row["path"] for row in context] == ["src/needle.py", "src/consumer.py"]
+    assert context[0]["sha256"] and context[0]["first_line"] == 1
+    assert "return 5" in context[0]["content"]

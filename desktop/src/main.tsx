@@ -68,7 +68,7 @@ const starters = [
 type Page = 'jobs' | 'chat' | 'capabilities' | 'skills' | 'memories' | 'mcp/tools' | 'settings' | 'bundles'
 
 interface CodingReport extends ReportText {
-  report_status: 'valid' | 'repaired' | 'unavailable'
+  report_status: 'valid' | 'repaired' | 'markdown' | 'unavailable'
   execution_evidence: {
     files: { path: string; sha256: string }[]
     workspace?: {
@@ -525,7 +525,8 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
             .filter(message => message.image_ids?.length || (message.content !== '' && message.content !== null))
             .map((message, index) => {
               const reportText = message.role === 'assistant' ? readReportText(message.content) : null
-              if (reportText && codingReport && latest && message.id.startsWith(`${latest.id}:`)) {
+              if (codingReport && latest && message.role === 'assistant' &&
+                  message.id.startsWith(`${latest.id}:`)) {
                 return null
               }
               return <article className={`message ${message.role}`} key={message.id || index}>
@@ -562,8 +563,9 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
             <article className="message assistant">
               <div className="message-role">编码执行结果</div>
               <div className="message-content">
-                {codingReport.report_status === 'unavailable'
-                  ? <p>执行已结束，报告生成失败。</p> : <ReportBody body={codingReport} />}
+                {codingReport.report_status === 'unavailable' && <p>未取得可用答复。以下为执行证据。</p>}
+                {codingReport.report_status === 'markdown' && <p>已保留模型答复。验收与变更以执行记录为准。</p>}
+                <ReportBody body={codingReport} />
                 {codingReport.execution_evidence.verification && (
                   <p>
                     {verificationLabels[codingReport.execution_evidence.verification.status]}

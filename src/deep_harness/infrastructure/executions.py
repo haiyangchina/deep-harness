@@ -321,6 +321,7 @@ class ExecutionLedger:
                     "admission_id": claim.admission.id,
                     "generation": claim.admission.generation,
                     "elapsed_seconds": round(elapsed, 3),
+                    "at": time.time(),
                     "result": result,
                 },
             )

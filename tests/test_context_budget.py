@@ -218,7 +218,9 @@ def test_deep_projection_keeps_current_tool_exchange_and_drops_old_external_cont
             return Request(messages)
 
     limits = ExecutionSettings(max_context_characters=2000, summary_characters=256)
-    middleware = HarnessGuardMiddleware(SimpleNamespace(limits=limits, model=DiagnosticModel()))
+    middleware = HarnessGuardMiddleware(SimpleNamespace(
+        limits=limits, model=DiagnosticModel(), session=SimpleNamespace(harness="general"),
+    ))
     current = [
         HumanMessage(content="new question"),
         AIMessage(content="", tool_calls=[{"name": "read", "args": {}, "id": "new"}]),

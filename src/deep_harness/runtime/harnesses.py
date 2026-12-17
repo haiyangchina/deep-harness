@@ -89,3 +89,31 @@ def parse_report(content: str) -> str:
             "harness_output", "Specialized harness must return its report schema"
         ) from exc
     return report.model_dump_json()
+
+
+def coding_report_body(content):
+    """Keep user-facing prose when an otherwise usable answer misses the JSON contract."""
+    try:
+        return json.loads(parse_report(content)), "valid"
+    except DomainError:
+        pass
+    text = content.strip() if isinstance(content, str) else ""
+    if text.startswith(("{", "[", "```json")):
+        try:
+            json.loads(text)
+        except ValueError:
+            if text.startswith(("{", "```json")):
+                text = ""
+        else:
+            text = ""
+    maximum = number("harness_report.max_chars")
+    if len(text) > maximum:
+        text = text[:maximum] + "…"
+    report = {
+        "summary": text or "Coding report could not be formatted.",
+        "evidence": [],
+        "changes": [],
+        "tests": [],
+        "limitations": [],
+    }
+    return report, "markdown" if text else "unavailable"

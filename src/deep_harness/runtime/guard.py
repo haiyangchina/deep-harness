@@ -13,12 +13,14 @@ around model calls:
 import asyncio
 import json
 import re
+from time import time
 
 from langchain.agents.middleware import AgentMiddleware, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langsmith import tracing_context
 
 from deep_harness.application.tools import LOCAL_READS, redact_command_output, redact_shell_receipt
+from deep_harness.application.web_tools import WEB_TOOL_NAMES
 from deep_harness.domain.identity import fingerprint
 from deep_harness.domain.models import DomainError
 from deep_harness.runtime.approval_checkpoint import pause_at_boundary
@@ -29,12 +31,12 @@ from deep_harness.runtime.models import model_errors
 from deep_harness.server_config import number
 
 _ANALYSIS = re.compile(
-    r"项目总结|总结|分析项目|通读|代码结构|代码定位|查找|定位|搜索|检索|解释|"
+    r"只读|项目总结|总结|分析项目|通读|代码结构|代码定位|查找|定位|搜索|检索|解释|"
     r"(?:项目|仓库|代码)(?:中|里)?\s*(?:是否|有没有|有无|(?:用)?有用|用[没未]用|依赖"
     r"|用[^。！？?\r\n]{1,80}(?:吗|么|[？?]))|"
     r"\b(?:does|is)\s+(?:this|the|our)\s+(?:project|repo(?:sitory)?|codebase)"
     r"\s+(?:use|using|depend(?:s)? on)\b|"
-    r"\b(?:summari[sz]e|overview|explain|locate|find|inspect|search)\b",
+    r"\b(?:read[- ]only|only read|summari[sz]e|overview|explain|locate|find|inspect|search)\b",
     re.I,
 )
 _ACTION = re.compile(
@@ -44,6 +46,39 @@ _ACTION = re.compile(
     r"\b(?:use|run|with|via)\s+`?(?:powershell|bash|grep|rg)\b",
     re.I,
 )
+
+
+_NEGATED_ACTION = re.compile(
+    r"(?:不要|无需|不)\s*(?:修改|更新|删除|执行命令|运行命令|运行测试)"
+    r"|\b(?:do not|don't|never)\s+(?:modify|update|delete|run(?: any)? (?:shell commands|tests))\b",
+    re.I,
+)
+
+# An explicit internet request must not be downgraded to local-only exploration.
+_INTERNET = re.compile(
+    r"联网|上网|互联网|在线|网页|网站|web|internet|online|搜索网页|网页搜索",
+    re.I,
+)
+
+# Web tools are read-only core capabilities, so they remain available when the
+# model is restricted to reads during an analysis-focused turn.
+FOCUSED_READS = LOCAL_READS | WEB_TOOL_NAMES
+
+
+def focused_coding_turn(messages, session, coding=True):
+    """Whether this coding turn should be restricted to read-only exploration."""
+    if not coding or "read_files" not in session.tools:
+        return False
+    latest = next(
+        (message.content for message in reversed(messages) if isinstance(message, HumanMessage)),
+        "",
+    )
+    return (
+        isinstance(latest, str)
+        and bool(_ANALYSIS.search(latest))
+        and not _ACTION.search(_NEGATED_ACTION.sub("", latest))
+        and not _INTERNET.search(latest)
+    )
 
 
 def tool_name(tool):
@@ -86,6 +121,67 @@ def exploration_exhausted(messages):
     )
 
 
+def coding_tool_excerpt(message, limit):
+    content = message.content
+    if len(content) <= limit:
+        return content
+    if message.name == "bash":
+        try:
+            row = json.loads(content)
+        except ValueError:
+            row = None
+        if isinstance(row, dict):
+            exit_code = row.get("exit_code")
+            stderr = str(row.get("stderr") or "").strip()
+            stdout = str(row.get("stdout") or "").strip()
+            detail = stderr or stdout
+            prefix = f"Command exit code: {exit_code}. Output tail:\n"
+            return prefix + detail[-max(1, limit - len(prefix)):]
+    return content[:limit] + "\n[Output excerpt]"
+
+
+def historical_coding_receipts(messages, limit):
+    """Give a later turn the facts that survive truncation, with their original tool references."""
+    rows = []
+    seen = set()
+    remaining = limit
+    for message in reversed(messages):
+        if not isinstance(message, ToolMessage) or not isinstance(message.content, str):
+            continue
+        if message.name not in {"bash", "edit", "write", "apply_patch", "merge_delegations"}:
+            continue
+        try:
+            payload = json.loads(message.content)
+        except ValueError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if message.name == "bash" and type(payload.get("exit_code")) is int:
+            clean = message.model_copy(update={"content": redact_shell_receipt(message.content)})
+            if payload["exit_code"]:
+                row = coding_tool_excerpt(clean, 220)
+            else:
+                row = "Command exit code: 0"
+        else:
+            files = payload.get("files", [payload])
+            changed = [
+                f'{item["path"]} ({item.get("sha256") or item.get("status") or "observed"})'
+                for item in files[:6] if isinstance(item, dict) and item.get("path")
+            ]
+            if not changed:
+                continue
+            row = f'{message.name}: {", ".join(changed)}'
+        if row in seen:
+            continue
+        seen.add(row)
+        row = f"- {row} [tool call {message.tool_call_id}]"
+        if len(row) + 1 > remaining:
+            break
+        remaining -= len(row) + 1
+        rows.append(row)
+    return "\n".join(reversed(rows))
+
+
 def finalization_messages(messages, admission_id):
     turn = current_turn(messages)
     user = turn[0].content if turn and isinstance(turn[0], HumanMessage) else ""
@@ -93,15 +189,12 @@ def finalization_messages(messages, admission_id):
     for message in turn:
         if not isinstance(message, ToolMessage) or not isinstance(message.content, str):
             continue
-        if message.name == "bash":
-            try:
-                code = json.loads(message.content).get("exit_code")
-                snippets.append(f"Command receipt exit code: {code}")
-            except (ValueError, AttributeError):
-                pass
-            continue
-        snippet = redact_command_output(message.content)
-        snippets.append(f"{message.name or 'tool'}: {snippet[:3000]}")
+        clean = message.model_copy(update={
+            "content": redact_shell_receipt(message.content) if message.name == "bash"
+            else redact_command_output(message.content),
+        })
+        limit = 700 if message.name == "bash" else 2400
+        snippets.append(f"{message.name or 'tool'}: {coding_tool_excerpt(clean, limit)}")
     evidence = "\n".join(snippets)[-9000:]
     system = SystemMessage(content=(
         "Give the final coding report now. Tools are unavailable. Use only the supplied "
@@ -160,22 +253,12 @@ class HarnessGuardMiddleware(AgentMiddleware):
         owner = self.runtime
         totals = await usage_totals(owner.store, owner.session.id, owner.claim.admission.id)
         original_tools = request.tools
-        focused = False
         coding = owner.session.harness == "coding" and not owner.delegation_id
-        if coding and "read_files" in owner.session.tools:
-            latest = next(
-                (m.content for m in reversed(request.messages) if isinstance(m, HumanMessage)),
-                "",
+        focused = focused_coding_turn(request.messages, owner.session, coding)
+        if focused:
+            request = request.override(
+                tools=[tool for tool in request.tools if tool_name(tool) in FOCUSED_READS]
             )
-            focused = (
-                isinstance(latest, str)
-                and bool(_ANALYSIS.search(latest))
-                and not _ACTION.search(latest)
-            )
-            if focused:
-                request = request.override(
-                    tools=[tool for tool in request.tools if tool_name(tool) in LOCAL_READS]
-                )
 
         projected, messages, prompt, digest, key = self._identity(
             request, original_tools, closing=False,
@@ -244,7 +327,9 @@ class HarnessGuardMiddleware(AgentMiddleware):
                 for index, message in enumerate(request.messages)
             ])
         event = {
-            "id": key, "phase": "finalizing" if closing else "exploring", "queue_ms": queue_ms,
+            "id": key, "admission_id": owner.claim.admission.id,
+            "phase": "finalizing" if closing else "exploring",
+            "queue_ms": queue_ms, "at": time(),
         }
         if owner.record_messages and owner.artifacts is not None:
             event["image_ids"] = included_ids(image_turns, images)
@@ -274,7 +359,7 @@ class HarnessGuardMiddleware(AgentMiddleware):
             raise DomainError(
                 "coding_finalization_tool_request", "Model requested tools in finalization"
             )
-        if focused and any(call["name"] not in LOCAL_READS for call in answer.tool_calls):
+        if focused and any(call["name"] not in FOCUSED_READS for call in answer.tool_calls):
             raise DomainError(
                 "coding_read_tool_denied", "Model requested a tool outside the read set"
             )
@@ -287,6 +372,7 @@ class HarnessGuardMiddleware(AgentMiddleware):
             "response_metadata": {
                 **answer.response_metadata,
                 "harness_queue_ms": queue_ms,
+                "harness_phase": event["phase"],
                 "harness_model_ms": round((clock() - inference_started) * 1000),
             },
             "usage": normalized_usage(
@@ -373,11 +459,17 @@ class HarnessGuardMiddleware(AgentMiddleware):
                 if isinstance(message, HumanMessage)
             ]
             summary = summarize("", user_history, owner.limits.summary_characters)
-            if summary:
-                note = HumanMessage(
-                    id=f"deep-context:{fingerprint(summary)}",
-                    content=f"Archived user inputs (historical context):\n{summary}",
-                )
+            note_text = f"Archived user inputs (historical context):\n{summary}" if summary else ""
+            variants = [note_text]
+            if owner.session.harness == "coding":
+                receipts = historical_coding_receipts(original[:first_turn], 1200)
+                if receipts:
+                    variants.insert(0, (
+                        note_text + "\nHistorical tool observations at earlier revisions "
+                        "(recheck before relying on them):\n" + receipts
+                    ).strip())
+            for text in filter(None, variants):
+                note = HumanMessage(id=f"deep-context:{fingerprint(text)}", content=text)
                 projected = [note.model_dump(mode="json"), *retained_payload]
                 history = json.dumps(projected, ensure_ascii=False, default=str)
                 if fits(len(history), len(history.encode())):
@@ -390,14 +482,17 @@ class HarnessGuardMiddleware(AgentMiddleware):
                  and not str(original[i].id).endswith(":finalizing")),
                 0,
             )
-            retained = list(original[latest_user:])
-            for cap in (1500, 300):
-                for index, message in enumerate(retained):
-                    if isinstance(message, ToolMessage) and isinstance(message.content, str):
-                        if len(message.content) > cap:
-                            retained[index] = message.model_copy(update={
-                                "content": message.content[:cap] + "\n[Output excerpt]",
-                            })
+            for cap, instruction_cap in ((1500, 12000), (300, 2000)):
+                retained = [
+                    message.model_copy(update={
+                        "content": coding_tool_excerpt(
+                            message, instruction_cap if message.name == "project_instructions"
+                            else cap,
+                        ),
+                    }) if isinstance(message, ToolMessage) and isinstance(message.content, str)
+                    else message
+                    for message in original[latest_user:]
+                ]
                 rows = [message.model_dump(mode="json") for message in retained]
                 history = json.dumps(rows, ensure_ascii=False, default=str)
                 if fits(len(history), len(history.encode())):

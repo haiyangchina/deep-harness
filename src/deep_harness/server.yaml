@@ -237,6 +237,7 @@ harness_evidence:
 harness_report:
   finalization_timeout_seconds: 45
   finalization_output_tokens: 640
+  # 保留历史覆盖配置的兼容性。Coding 可读文本直接交付。
   repair_input_chars: 8000
   repair_timeout_seconds: 20
   summary_max_length: 8000

@@ -529,3 +529,37 @@ async def test_workspace_worker_timeout_reaps_process_before_retry(tmp_path, mon
         pass
     task = await manager.prepare("test", "copy")
     assert task.mode == "copy" and manager.state("test") == "ready"
+
+
+@pytest.mark.parametrize("destination_created", [False, True])
+def test_publish_copy_retries_only_unpublished_windows_sharing_error(
+    tmp_path, monkeypatch, destination_created,
+):
+    staging = tmp_path / "staged"
+    staging.mkdir()
+    target = tmp_path / "tree"
+    (staging / "file.txt").write_text("copied", encoding="utf-8")
+    rename = type(staging).rename
+    attempts = 0
+
+    def fail_first(path, destination):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            if destination_created:
+                target.mkdir()
+            error = PermissionError("simulated sharing refusal")
+            error.winerror = 32
+            raise error
+        return rename(path, destination)
+
+    monkeypatch.setattr(type(staging), "rename", fail_first)
+    if destination_created:
+        with pytest.raises(PermissionError, match="sharing refusal"):
+            task_workspaces.publish_copy(staging, target)
+        assert attempts == 1
+        assert staging.is_dir() and list(target.iterdir()) == []
+    else:
+        task_workspaces.publish_copy(staging, target)
+        assert attempts == 2
+        assert (target / "file.txt").read_text(encoding="utf-8") == "copied"

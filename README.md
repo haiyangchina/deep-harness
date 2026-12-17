@@ -44,6 +44,16 @@ deep-harness --help
 
 桌面编码任务支持在安全边界暂停并继续，也可以从「开发进程」手动启动本地 watch 或开发服务、查看输出和停止进程。CLI 的 `process SESSION_ID --command "命令" --request-id ID` 会保留当前 Profile owner，直到进程退出或用户中断。
 
+### 从编辑器发起任务
+
+用 `--focus` 和 `--focus-line` 把当前文件和行号交给 Coding Agent。入口会校验文件位于工作区内。Agent 通过原有工具读取文件。VS Code 可将 [任务模板](examples/vscode-coding-tasks.json) 复制到工作区的 `.vscode/tasks.json`。让 VS Code 从专用 Conda 环境找到 `deep-harness`，打开目标文件，再运行 `deep-harness: coding task at cursor`。模板使用工作区下的 `.state/editor`。
+
+```powershell
+deep-harness --state-dir .state --workspace . chat --harness coding --workspace-mode worktree --focus src/main.py --focus-line 42 "检查这里的边界条件并修复"
+```
+
+CLI 回传会话、输入和审批信息。从同一个工作区、状态目录及 Profile 调用 `approve` 继续，使用 `diff` 查看本轮差异，使用 `delivery` 查看或应用整个隔离任务的改动。
+
 ## 能力与权限
 
 | 类别 | 工具 |
@@ -99,5 +109,21 @@ Docker 编码会话的「沙箱开发进程」支持在同一任务副本中启�
 [实例示例](examples/instance.yaml)包含本机 Ollama、DeepSeek、千问兼容端点及采购、工单两个业务流程。业务 Agent 可选已有工具、HTTP 连接器和配置的 MCP。工作流执行草稿、JSON Schema 验收与审批提交，能查询未知写入的外部状态。服务器 Shell 可选择 Docker 隔离模式，详见[部署方式](deploy/README.md)。
 
 ## 测试
+
+真实模型评测显式运行，默认走本机 Ollama。使用专用 Conda 环境，TypeScript 写任务还需要 PATH 中的 Node 24。每轮创建临时项目和状态。脚本只批准任务目标文件与固定验收命令。隐藏检查由评测脚本在 Agent 可见工作区之外定义，并以工作区为运行目录。JSON 包含逐题结果、耗时、审批次数、token 使用及失败原因。测试集未全部通过时返回状态码 1。
+
+```powershell
+conda run -n deep-harness python scripts/evaluate_live_coding.py --list
+conda run -n deep-harness python scripts/evaluate_live_coding.py --case read-entry --case fix-coupon
+conda run -n deep-harness python scripts/evaluate_live_coding.py --report "$env:TEMP/deep-harness-live.json"
+```
+
+实际仓库的 Python 符号定位与工作区重新观测耗时，可用只读微基准测量。
+
+```powershell
+conda run -n deep-harness python scripts/benchmark_coding.py --workspace . --query CodingWorkspace --runs 5
+```
+
+日常离线回归独立运行。
 
 使用专用 Conda 解释器运行 `scripts/run_tests.sh`，设置 `Harness_PYTHON` 为该解释器的绝对路径。桌面在 `desktop/` 下运行 `npm test` 和 `npm run typecheck`。测试使用临时状态、离线模型和可控工具。不需要运行 Ollama 或访问真实搜索供应商。

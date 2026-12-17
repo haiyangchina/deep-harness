@@ -96,7 +96,7 @@ flowchart TB
 - **Standard** 用 `StateGraph` 编译 `model → tools → model` 循环，模型没有工具调用时结束。图按 session ID 保存 checkpoint。模型侧使用项目的持久上下文投影，按完整轮次归档并维护摘要；必要时缩减当前请求中的工具输出。业务 transcript 保留完整记录。
 - **Deep** 由 `HarnessRuntime` 构造 `create_deep_agent()`，`agent.py` 提供 profile 注册、提示及中间件辅助函数。图使用 SDK `StateBackend`，宿主文件读取、写入和终端通过项目工具进入 `ToolGateway`。`HarnessGuardMiddleware` 围绕模型调用检查 owner、暂停点、预算及回执，工具侧的审批和回执复用位于 `HarnessRuntime._tool()`。Deep 在请求时投影消息，裁减较早轮次并优先保留当前工具交换。两套路径的快照可共享 `persisted-v2` 标签，投影算法仍各自实现。
 - **模型** 默认使用本机 Ollama `qwen3.5:9b`，窗口 32768 tokens，关闭 reasoning。OpenAI-compatible 使用 LangChain 适配器。确定性 `DiagnosticModel` 用于显式诊断和离线测试。应用同时约束模型调用次数、工具调用次数、累计 token 和主动运行时间。默认每次 admission 上限为 16 次模型调用、64 次工具调用、100000 tokens 和 600 秒，审批等待期间暂停累计主动运行时间。
-- **报告** 专业 Deep 会话的报告由宿主在图运行后解析和校验。Coding 先登记报告收尾检查点，使用真实命令退出码和文件 SHA-256 构造证据。格式错误时可尝试一次有时限的无工具修复，仍失败时输出 `report_status=unavailable` 及已有持久证据。
+- **报告** 专业 Deep 会话的报告由宿主在图运行后解析和校验。Coding 先登记报告收尾检查点，使用真实命令退出码和文件 SHA-256 构造证据。首答为可读 Markdown 时直接保留正文并标记 `report_status=markdown`。无法取得可读答复时标记 `unavailable`，仍由宿主提供读取、修改和验收证据。
 
 来源见 [Harness 声明](src/deep_harness/application/harness_spec.py)、[Standard 图](src/deep_harness/runtime/standard.py)、[Deep 图](src/deep_harness/runtime/deep.py)、[模型守卫](src/deep_harness/runtime/guard.py)、[上下文](src/deep_harness/runtime/context.py)和[默认配置](src/deep_harness/server.yaml)。
 

@@ -10,6 +10,7 @@ from contextlib import AsyncExitStack, nullcontext
 from dataclasses import asdict
 from functools import lru_cache, partial
 from pathlib import Path
+from time import time
 from typing import Literal
 from weakref import WeakKeyDictionary
 
@@ -406,6 +407,15 @@ class ToolGateway:
         execution_started = clock()
         failure = None
         shallow_fallback = False
+        phase = {}
+        if self.coding_workspace is not None:
+            if call.name == "bash":
+                if arguments.purpose in {"reproduce", "verify"}:
+                    phase["coding_stage"] = arguments.purpose
+            elif call.name in PROJECT_WRITERS:
+                phase["coding_stage"] = "edit"
+            elif call.name in LOCAL_READS:
+                phase["coding_stage"] = "locate"
 
         async def dispatch():
             nonlocal dispatched
@@ -414,7 +424,7 @@ class ToolGateway:
             # Emit a progress event at the moment the tool starts doing real work.
             # Without this the activity feed stays silent for the whole (possibly
             # very long) tool await and the UI appears frozen.
-            await self._progress("tool.started", key, call.name, phase="started")
+            await self._progress("tool.started", key, call.name, phase="started", **phase)
 
         verify = (
             self.coding_workspace is not None
@@ -526,6 +536,7 @@ class ToolGateway:
             key,
             call.name,
             phase="failed" if failure else "completed",
+            **phase,
             **({"error_code": failure} if failure else {}),
             **({"fallback": "shallow"} if shallow_fallback else {}),
             elapsed_ms=round(
@@ -545,7 +556,7 @@ class ToolGateway:
                     kind,
                     {
                         "admission_id": self.claim.admission.id,
-                        "effect_id": effect_id, "tool": tool, **payload,
+                        "effect_id": effect_id, "tool": tool, "at": time(), **payload,
                     },
                 )
         except Exception:
@@ -642,6 +653,7 @@ class ToolGateway:
                 payload = json.dumps({
                     "name": name, "arguments": arguments.model_dump(),
                     "scope": asdict(self.scope), "permission_mode": self.session.permission_mode,
+                    "include_context": self.coding_workspace is not None and name == "search_files",
                 }, default=str).encode("utf-8")
                 output = await run_workspace_process("workspace_reader", payload)
             if "error" in output:

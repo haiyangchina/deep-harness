@@ -413,6 +413,22 @@ class DelegationLedger:
             )
             return [dict(row) for row in rows.mappings()]
 
+    async def admission_reads(self, claim):
+        receipts = s.delegation_tool_receipts
+        async with self.store.engine.connect() as conn:
+            rows = await conn.execute(
+                select(receipts.c.id, receipts.c.delegation_id, receipts.c.name, receipts.c.result)
+                .join(s.delegations, s.delegations.c.id == receipts.c.delegation_id)
+                .where(
+                    s.delegations.c.admission_id == claim.admission.id,
+                    s.delegations.c.status == "completed",
+                    receipts.c.name.in_(("read", "read_files", "search_files")),
+                )
+                .order_by(receipts.c.id.desc())
+                .limit(48)
+            )
+            return list(rows.mappings())
+
     async def admission_summary(self, claim):
         async with self.store.engine.connect() as conn:
             rows = await conn.execute(

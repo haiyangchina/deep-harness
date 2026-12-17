@@ -4,12 +4,13 @@ import asyncio
 import json
 from contextlib import nullcontext
 from dataclasses import replace
+from time import time
 
 from deepagents import create_deep_agent
 from deepagents.backends import StateBackend
 from deepagents.middleware import FilesystemMiddleware
 from langchain.tools import ToolRuntime
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import END
@@ -25,7 +26,13 @@ from deep_harness.application.coding_evidence import (
 )
 from deep_harness.application.harness_spec import spec_for
 from deep_harness.application.tools import LOCAL_READS, ToolGateway, tool_definitions
-from deep_harness.application.workspace import CODING_RESEARCH_TOOLS, CODING_TOOLS, READ_TOOLS
+from deep_harness.application.workspace import (
+    CODING_RESEARCH_TOOLS,
+    CODING_TOOLS,
+    READ_TOOLS,
+    instruction_paths,
+    instruction_version,
+)
 from deep_harness.domain.identity import fingerprint
 from deep_harness.domain.models import DomainError, ToolCall
 from deep_harness.infrastructure import schema as s
@@ -53,9 +60,9 @@ from deep_harness.runtime.guard import (
     finalization_messages,
     finalization_timeout,
 )
-from deep_harness.runtime.harnesses import HarnessReport, parse_report
+from deep_harness.runtime.harnesses import coding_report_body, parse_report
 from deep_harness.runtime.images import user_message
-from deep_harness.runtime.inference import normalized_usage, usage_totals
+from deep_harness.runtime.inference import normalized_usage
 from deep_harness.runtime.models import LangChainModel, to_langchain
 from deep_harness.server_config import number
 
@@ -208,6 +215,48 @@ class HarnessRuntime:
             response_metadata=saved.get("response_metadata", {}),
         )
 
+    async def _require_project_instructions(self, call, state):
+        if self.session.harness != "coding" or "project_instructions" not in self.session.tools:
+            return
+        if call.name in {"edit", "write"}:
+            paths = [call.arguments["path"]]
+        elif call.name == "apply_patch":
+            paths = [row["path"] for row in call.arguments["files"]]
+        else:
+            return
+        workspace = self.scope.workspace
+
+        def relevant_instructions():
+            required = {}
+            for path in paths:
+                if not self.gateway.path(path).is_relative_to(workspace):
+                    continue
+                for instruction in instruction_paths(path, workspace, self.gateway.path):
+                    required[instruction.relative_to(workspace).as_posix()] = instruction_version(
+                        instruction.stat()
+                    )
+            return required
+
+        required = await asyncio.to_thread(relevant_instructions)
+        if not required:
+            return
+        observed = set()
+        for message in state.get("messages", []):
+            if not isinstance(message, ToolMessage) or message.name != "project_instructions":
+                continue
+            try:
+                receipt = json.loads(message.content)
+            except (TypeError, ValueError):
+                continue
+            for row in receipt.get("files", []):
+                observed.add((row["path"], row.get("version")))
+        if required.items() - observed:
+            raise DomainError(
+                "project_instructions_required",
+                "Read project_instructions for these target paths before editing: "
+                + ", ".join(paths)[:1000],
+            )
+
     def _tool(self, spec):
         original = spec["name"]
         name = original
@@ -298,6 +347,7 @@ class HarnessRuntime:
                         operation = await self._merge_call(call) if original == (
                             "merge_delegations"
                         ) else call
+                        await self._require_project_instructions(operation, runtime.state)
                         await self.gateway.check_repeated_command(operation)
                         required = self.gateway.approval_reason(operation) is not None
                         if required and not await self._approval(operation):
@@ -547,73 +597,6 @@ class HarnessRuntime:
             raise DomainError("approval_missing", "No durable approval decision exists")
         return decision == "approve"
 
-    async def _repair_report(self, answer, evidence):
-        limit = number("harness_report.repair_input_chars")
-        prompt = (
-            "Reformat the previous coding answer into the supplied JSON schema. "
-            "Return only a JSON object. Use the same language. Use receipts as evidence. "
-            "Do not claim any action beyond the previous answer and receipts. "
-            + json.dumps(HarnessReport.model_json_schema(), ensure_ascii=False)
-        )
-        messages = [
-            {
-                "role": "user",
-                "content": json.dumps(
-                    {
-                        "answer": str(answer)[:limit],
-                        "receipts_excerpt": json.dumps(evidence, ensure_ascii=False)[:limit],
-                    },
-                    ensure_ascii=False,
-                ),
-            }
-        ]
-        input_bytes = len(prompt.encode()) + len(messages[0]["content"].encode())
-        model_budget = self.model.context_budget_bytes
-        if len(prompt) + len(messages[0]["content"]) > self.limits.max_context_characters or (
-            model_budget is not None and input_bytes > model_budget
-        ):
-            return None
-        digest = fingerprint({"prompt": prompt, "messages": messages})
-        key = f"{self.claim.admission.id}:coding:report:{digest[:32]}"
-        # Bound the shared-semaphore wait too; report repair is optional, so a
-        # stuck model slot must degrade to "no repair" rather than hang the run.
-        try:
-            async with asyncio.timeout(self.request_timeout):
-                return await self._repair_report_locked(prompt, messages, digest, key)
-        except TimeoutError:
-            return None
-
-    async def _repair_report_locked(self, prompt, messages, digest, key):
-        async with self.model_lock:
-            saved = await self.receipts.model_result(key, digest)
-            if saved is None:
-                totals = await usage_totals(self.store, self.session.id, self.claim.admission.id)
-                if (
-                    totals["model_calls"] >= self.limits.max_model_calls
-                    or totals["total_tokens"] >= self.limits.max_run_tokens
-                ):
-                    return None
-                await pause_at_boundary(self.pause_probe, self.claim.admission.generation)
-                try:
-                    async with asyncio.timeout(
-                        min(self.request_timeout, number("harness_report.repair_timeout_seconds"))
-                    ):
-                        saved = await self.model.complete(prompt, messages, ())
-                except Exception:
-                    # Only the provider request is optional. Ledger failures still propagate.
-                    saved = {"content": "", "tool_calls": []}
-                saved["usage"] = normalized_usage(saved, prompt, messages)
-                await self.receipts.save_model(
-                    self.claim, key, digest, saved, append_to_history=False
-                )
-            if (await usage_totals(self.store, self.session.id, self.claim.admission.id))[
-                "total_tokens"
-            ] > self.limits.max_run_tokens:
-                return None
-        if saved.get("tool_calls"):
-            return None
-        return saved.get("content")
-
     async def _coding_report(self, answer, *, receipts_only=False):
         messages = await self.store.history(self.session.id, admission_id=self.claim.admission.id)
         files, commands, last_write = coding_evidence(messages)
@@ -632,7 +615,9 @@ class HarnessRuntime:
                 for command in commands
             ],
         }
-        evidence["reads"] = reading_evidence(messages)
+        evidence["reads"] = reading_evidence(
+            messages, await self.delegations.admission_reads(self.claim)
+        )
         evidence["delegations"] = await self.delegations.admission_summary(self.claim)
         state = await self.graph.aget_state(self.config)
         evidence["plan"] = state.values.get("todos", [])
@@ -661,35 +646,21 @@ class HarnessRuntime:
                 "status": verification_status, "receipt": verifier,
                 "required_command": self.verification_command,
             }
-        report_status = "valid"
-        try:
-            report = json.loads(parse_report(answer))
-        except DomainError:
-            repaired = await self._repair_report(
-                answer, {key: evidence[key][-16:] for key in ("files", "commands")}
-            )
-            try:
-                report = json.loads(parse_report(repaired))
-                report_status = "repaired"
-            except DomainError:
-                report = HarnessReport(
-                    summary="Coding report could not be formatted.",
-                    evidence=[],
-                    changes=[],
-                    tests=[],
-                    limitations=[],
-                ).model_dump()
-                report_status = "unavailable"
-        if evidence["reads"]:
+        report, report_status = coding_report_body(answer)
+        reads = evidence["reads"]
+        report["evidence"] = [
+            row for row in report["evidence"] if is_observed_reference(row["source"], reads)
+        ]
+        if not report["evidence"]:
             report["evidence"] = [
-                row for row in report["evidence"]
-                if is_observed_reference(row["source"], evidence["reads"])
+                {
+                    "source": f'{row["path"]}:{row["first_line"]}-{row["last_line"]}'
+                    if row["first_line"] and row["last_line"] else row["path"],
+                    "observation": "File read during this run.",
+                }
+                for row in reads[:6]
             ]
-            if not report["evidence"] and report_status != "unavailable":
-                report["evidence"] = [
-                    {"source": row["path"], "observation": "File read during this run."}
-                    for row in evidence["reads"][:6]
-                ]
+        report["changes"] = []
         report["tests"] = [
             f"{row['command']} (exit {row['exit_code']}, receipt {row['receipt_id']})"
             for row in evidence["commands"]
@@ -716,7 +687,13 @@ class HarnessRuntime:
         messages = await self.store.history(self.session.id, admission_id=self.claim.admission.id)
         files, commands, _ = coding_evidence(messages)
         reads = reading_evidence(messages)
-        if not (reads or files or commands):
+        attempted_reads = [
+            call["name"]
+            for row in messages
+            for call in row.get("tool_calls", [])
+            if call["name"] in {"read", "read_files", "search_files"}
+        ]
+        if not (reads or files or commands or attempted_reads):
             return {
                 "status": "interrupted",
                 "result": f"Execution stopped [{reason}]. No confirmed coding evidence collected.",
@@ -727,6 +704,10 @@ class HarnessRuntime:
         }.get(reason, "未生成完整答复。")
         lines = [f"部分结果 [{reason}]。{explanation}"]
         lines.extend(project_facts(messages))
+        if not reads:
+            lines.extend(
+                f"- 已尝试 {name}（无可用回执）" for name in attempted_reads[:8]
+            )
         lines.extend(f"- 已读取 `{row['path']}`" for row in reads[:12])
         lines.extend(f"- 已修改 `{row['path']}`" for row in files[:12])
         lines.extend(
@@ -753,14 +734,21 @@ class HarnessRuntime:
         key = f"{admission.id}:summary:retry:{digest[:24]}"
         response = await self.receipts.model_result(key, digest)
         if response is None:
+            clock = asyncio.get_running_loop().time
+            enqueued = clock()
             try:
                 async with asyncio.timeout(finalization_timeout(self.request_timeout)):
                     async with self.model_lock:
+                        started = clock()
                         async with self.store.transaction() as conn:
                             await self.executions.assert_claim(conn, self.claim)
                             await self.store.append_event(
                                 conn, self.session.id, "model.started",
-                                {"id": key, "admission_id": admission.id, "phase": "finalizing"},
+                                {
+                                    "id": key, "admission_id": admission.id, "phase": "finalizing",
+                                    "queue_ms": round((started - enqueued) * 1000),
+                                    "at": time(),
+                                },
                             )
                         settings = (
                             {"num_predict": number("harness_report.finalization_output_tokens")}
@@ -775,11 +763,19 @@ class HarnessRuntime:
                 return await self.partial_coding_result("coding_finalization")
             if response.get("tool_calls"):
                 return await self.partial_coding_result("coding_finalization_tool_request")
-            try:
-                parse_report(response.get("content"))
-            except DomainError:
+            _, report_status = coding_report_body(response.get("content"))
+            if report_status == "unavailable":
                 return await self.partial_coding_result("coding_finalization")
-            response.update(id=key, usage=normalized_usage(response, prompt, inputs))
+            response.update(
+                id=key,
+                usage=normalized_usage(response, prompt, inputs),
+                response_metadata={
+                    **response.get("response_metadata", {}),
+                    "harness_queue_ms": round((started - enqueued) * 1000),
+                    "harness_model_ms": round((clock() - started) * 1000),
+                    "harness_phase": "finalizing",
+                },
+            )
             await self.receipts.save_model(self.claim, key, digest, response)
         answer = response["content"]
         updated = await self.graph.aupdate_state(

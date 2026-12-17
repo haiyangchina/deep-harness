@@ -11,6 +11,7 @@ import tempfile
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
+from time import sleep
 from uuid import uuid4
 
 from filelock import AsyncFileLock
@@ -25,6 +26,24 @@ from deep_harness.infrastructure.coding_workspace import capture
 from deep_harness.infrastructure.windows_job import WindowsJob
 
 PREPARATION_TIMEOUT_SECONDS = 90
+
+
+def publish_copy(staging, root):
+    """Retry a Windows sharing refusal only while the verified copy is still private."""
+    for attempt in range(4):
+        try:
+            staging.rename(root)
+            return
+        except PermissionError as exc:
+            if (
+                attempt == 3
+                or getattr(exc, "winerror", None) not in {5, 32}
+                or not staging.is_dir()
+                or staging.resolve() != staging
+                or os.path.lexists(root)
+            ):
+                raise
+            sleep(0.05 * (attempt + 1))
 
 
 def git(root, *arguments):
@@ -304,7 +323,7 @@ class TaskWorkspaces:
                         raise DomainError(
                             "workspace_conflict", f"Project changed during copy: {name}"
                         )
-                staging.rename(root)
+                publish_copy(staging, root)
             self.save(marker, record, "built")
         except (OSError, subprocess.SubprocessError, DomainError) as exc:
             raise DomainError(

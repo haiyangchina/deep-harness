@@ -1,0 +1,38 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "deep-harness: coding task at cursor",
+      "type": "process",
+      "command": "deep-harness",
+      "args": [
+        "--state-dir",
+        "${workspaceFolder}/.state/editor",
+        "--workspace",
+        "${workspaceFolder}",
+        "chat",
+        "--harness",
+        "coding",
+        "--workspace-mode",
+        "auto",
+        "--focus",
+        "${file}",
+        "--focus-line",
+        "${lineNumber}",
+        "--",
+        "${input:codingRequest}"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": []
+    }
+  ],
+  "inputs": [
+    {
+      "id": "codingRequest",
+      "type": "promptString",
+      "description": "What should deep-harness investigate or change?"
+    }
+  ]
+}
