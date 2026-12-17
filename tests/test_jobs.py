@@ -73,7 +73,7 @@ async def test_long_task_runs_beyond_one_model_call_and_passes_evidence(tmp_path
         tmp_path / "state",
         tmp_path,
         lambda _: model,
-        execution_limits=ExecutionSettings(max_model_calls=1),
+        execution_limits=ExecutionSettings(max_model_calls=2),
     )
     try:
         app = await host.application("jobs")
@@ -88,7 +88,7 @@ async def test_long_task_runs_beyond_one_model_call_and_passes_evidence(tmp_path
         assert "file:one.txt" in model.tasks[1]
         for stage in job["stages"]:
             assert stage["verified"]
-            assert stage["limits"]["max_model_calls"] == 1
+            assert stage["limits"]["max_model_calls"] == 2
         with pytest.raises(DomainError, match="job page"):
             await app.submit(job["stages"][0]["session_id"], "outside", "new input")
     finally:

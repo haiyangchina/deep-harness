@@ -44,7 +44,10 @@ def parser():
     chat.add_argument("--session", help="Continue an existing session")
     chat.add_argument("--focus", type=Path, help="Active editor file within the workspace")
     chat.add_argument("--focus-line", type=int, help="One-based active editor line")
-    chat.add_argument("--harness", choices=list(HARNESSES))
+    chat.add_argument(
+        "--harness", choices=list(HARNESSES),
+        help="Deprecated: all sessions use one unified harness; kept as a compatibility alias.",
+    )
     chat.add_argument("--workspace-mode", choices=["auto", "worktree", "copy", "in_place"])
     chat.add_argument("--verify-command")
     chat.add_argument("--permission-mode", choices=["ask", "auto", "full"])
@@ -66,12 +69,16 @@ def parser():
         help="Grant memory saves under the session approval policy",
     )
     chat.add_argument(
-        "--read-only", action="store_true", help="Grant only the read-only core tools"
+        "--read-only", action="store_true",
+        help="Deprecated: no-op; all tools are granted and approval policy is the boundary.",
     )
     chat.add_argument("--submission-id", help="Stable ID for safe submission retries")
     repl = commands.add_parser("repl")
     repl.add_argument("--session")
-    repl.add_argument("--harness", choices=list(HARNESSES))
+    repl.add_argument(
+        "--harness", choices=list(HARNESSES),
+        help="Deprecated: all sessions use one unified harness; kept as a compatibility alias.",
+    )
     repl.add_argument("--workspace-mode", choices=["auto", "worktree", "copy", "in_place"])
     repl.add_argument("--verify-command")
     repl.add_argument("--permission-mode", choices=["ask", "auto", "full"])
@@ -171,6 +178,11 @@ def parser():
     curation_decide = commands.add_parser("curation-decide")
     curation_decide.add_argument("candidate_id")
     curation_decide.add_argument("--decision", required=True, choices=["accept", "reject"])
+    context = commands.add_parser("context", help="Inspect the context projection state")
+    context.add_argument("session")
+    compact = commands.add_parser("compact", help="Compact or reset a session context")
+    compact.add_argument("session")
+    compact.add_argument("--mode", choices=["soft", "reset"], default="soft")
     usage = commands.add_parser("usage")
     usage.add_argument("session")
     fork = commands.add_parser("fork")

@@ -1,23 +1,25 @@
-"""Capability manifest is the single source of truth for new session grants."""
+"""Capability manifest is the single source of truth for session grants."""
 
 from typing import get_args
 
 import pytest
 
 from deep_harness.application.capabilities import (
+    ALL_BUILTIN_TOOLS,
     CAPABILITY_VERSION,
     CORE_TOOLS,
     EXTENSION_TOOLS,
     HARNESSES,
+    PUBLIC_HARNESSES,
     READ_ONLY_CORE,
-    READ_ONLY_HARNESSES,
     WEB_TOOLS,
     derive_grants,
     manifest,
 )
+from deep_harness.application.tools import TOOL_ARGUMENTS
 from deep_harness.application.workspace import CODING_TOOLS, MUTATING_TOOLS, READ_TOOLS
 from deep_harness.bootstrap import ProjectHost
-from deep_harness.domain.models import DomainError, Harness
+from deep_harness.domain.models import DomainError, Harness, is_coding_like
 from deep_harness.runtime.harnesses import GUIDES, harness_contract, harness_prompt
 from deep_harness.runtime.models import DiagnosticModel
 from deep_harness.transports.api import CreateSession, create_api
@@ -29,18 +31,20 @@ def test_manifest_describes_four_core_capabilities():
     assert [cap["key"] for cap in data["capabilities"]] == [
         "file_read",
         "file_write",
+        "task_control",
         "command_exec",
         "web_access",
     ]
     assert all("sub_capabilities" not in cap for cap in data["capabilities"])
     assert data["core_tools"] == list(CORE_TOOLS)
-    assert len(CORE_TOOLS) == 11 and "local_time" not in CORE_TOOLS
-    assert "repo_map" in CORE_TOOLS
+    assert len(CORE_TOOLS) == 14 and "local_time" not in CORE_TOOLS
+    assert {"repo_map", "context_pack", "load_skill", "task_plan"} <= set(CORE_TOOLS)
     assert set(WEB_TOOLS) <= set(CORE_TOOLS)
     assert set(WEB_TOOLS) <= set(READ_ONLY_CORE)
     assert set(data["extensions"]) == set(EXTENSION_TOOLS)
-    assert data["harnesses"] == list(HARNESSES)
-    assert set(data["read_only_harnesses"]) == READ_ONLY_HARNESSES
+    assert data["harnesses"] == list(PUBLIC_HARNESSES) == ["unified"]
+    assert data["read_only_harnesses"] == []
+    assert set(data["all_builtin_tools"]) == ALL_BUILTIN_TOOLS
     assert [scope["key"] for scope in data["access_scopes"]] == [
         "file_operations",
         "terminal_commands",
@@ -58,72 +62,57 @@ def test_manifest_describes_four_core_capabilities():
     assert data["hard_boundaries"]
 
 
+def test_full_tool_set_matches_registered_tool_arguments():
+    assert ALL_BUILTIN_TOOLS == set(TOOL_ARGUMENTS)
+    assert len(ALL_BUILTIN_TOOLS) == 23
+
+
 def test_harness_contract_is_shared_by_domain_guides_and_manifest():
     assert HARNESSES == get_args(Harness)
-    assert set(HARNESSES) == {"general", "coding", "research", "research_web"}
-    assert READ_ONLY_HARNESSES == frozenset({"research", "research_web"})
+    assert "unified" in HARNESSES
     assert set(GUIDES) == set(HARNESSES)
+    assert is_coding_like("unified") and is_coding_like("coding")
+    assert not is_coding_like("general") and not is_coding_like("research_web")
     assert "[n]" in GUIDES["research_web"]
-    assert harness_prompt("base", "research_web").startswith("base\n\n")
-    assert harness_contract("research_web") != harness_contract("research")
+    assert "repo_map" in GUIDES["unified"] and "purpose=verify" in GUIDES["unified"]
+    assert harness_prompt("base", "unified").startswith("base\n\n")
+    assert harness_contract("unified") != harness_contract("general")
 
 
-def test_api_contract_accepts_research_web():
-    body = CreateSession(request_id="x", prompt="p", harness="research_web")
-    assert body.harness == "research_web"
+def test_api_contract_accepts_unified():
+    body = CreateSession(request_id="x", prompt="p", harness="unified")
+    assert body.harness == "unified"
+    assert CreateSession(request_id="x", prompt="p").harness == "unified"
 
 
 def test_workspace_constants_are_derived():
-    assert set(READ_ONLY_CORE) == {"read", "list_files", "search_files", "repo_map", *WEB_TOOLS}
+    assert set(READ_ONLY_CORE) == {
+        "read", "list_files", "search_files", "repo_map", "context_pack", "load_skill",
+        "task_plan", *WEB_TOOLS,
+    }
     assert not set(WEB_TOOLS) & MUTATING_TOOLS
     assert set(READ_TOOLS) == set(READ_ONLY_CORE)
     assert {"write", "edit", "bash", "apply_patch"} <= MUTATING_TOOLS
     assert set(CORE_TOOLS) | {
         "apply_patch", "project_instructions", "symbols", "code_navigation", "read_files",
     } == set(CODING_TOOLS)
+    assert set(CODING_TOOLS) <= ALL_BUILTIN_TOOLS
+    assert set(MUTATING_TOOLS) <= ALL_BUILTIN_TOOLS
 
 
-@pytest.mark.parametrize(
-    "harness,expected",
-    [
-        ("general", CORE_TOOLS),
-        ("coding", (*CORE_TOOLS, "apply_patch", "project_instructions", "symbols",
-                    "delegate_task", "check_delegation", "merge_delegations", "code_navigation",
-                    "read_files")),
-        ("research", READ_ONLY_CORE),
-        ("research_web", READ_ONLY_CORE),
-    ],
-)
-def test_derive_grants_for_each_harness(harness, expected):
-    assert derive_grants(harness) == tuple(sorted(expected))
+@pytest.mark.parametrize("harness", list(HARNESSES))
+def test_derive_grants_gives_full_set_for_every_harness(harness):
+    assert derive_grants(harness) == tuple(sorted(ALL_BUILTIN_TOOLS))
+    assert set(derive_grants(harness)) & MUTATING_TOOLS
 
 
-@pytest.mark.parametrize("harness", sorted(READ_ONLY_HARNESSES))
-def test_read_only_harnesses_never_grant_mutating_tools(harness):
-    granted = set(derive_grants(harness))
-    assert granted == set(READ_ONLY_CORE)
-    assert not granted & MUTATING_TOOLS
-    assert set(WEB_TOOLS) <= granted
-    with pytest.raises(DomainError, match="Research harness cannot receive mutating tools"):
-        derive_grants(harness, ("save_memory",))
-
-
-def test_extensions_are_explicit_and_gated():
-    assert derive_grants("general", ("delegate_task",)) == tuple(
-        sorted({*CORE_TOOLS, "delegate_task", "check_delegation"})
-    )
-    assert derive_grants("general", ("save_memory",)) == tuple(
-        sorted({*CORE_TOOLS, "save_memory"})
-    )
-    assert "mcp__srv__tool" in derive_grants(
-        "general", mcp_tools=("mcp__srv__tool",)
-    )
-    with pytest.raises(DomainError, match="Unknown extension capability"):
-        derive_grants("general", ("unknown_tool",))
-    with pytest.raises(DomainError, match="Research harness cannot receive mutating tools"):
-        derive_grants("research", ("save_memory",))
+def test_extensions_are_ignored_and_mcp_is_explicit():
+    # Legacy extension flags are wire-compatible no-ops: everything is granted.
+    assert derive_grants("unified", ("delegate_task",)) == tuple(sorted(ALL_BUILTIN_TOOLS))
+    assert derive_grants("unified", ("save_memory",)) == tuple(sorted(ALL_BUILTIN_TOOLS))
+    assert "mcp__srv__tool" in derive_grants("unified", mcp_tools=("mcp__srv__tool",))
     with pytest.raises(DomainError, match="mcp__server__tool"):
-        derive_grants("general", mcp_tools=("mcp__broken",))
+        derive_grants("unified", mcp_tools=("mcp__broken",))
 
 
 def test_api_exposes_capabilities_route(tmp_path):
@@ -133,51 +122,38 @@ def test_api_exposes_capabilities_route(tmp_path):
     assert "/profiles/{profile_id}/capabilities" in paths
 
 
-async def test_create_session_derives_grants_and_keeps_explicit_override(tmp_path):
+async def test_create_session_derives_full_grant_and_normalizes_legacy(tmp_path):
     host = ProjectHost(tmp_path / "state", tmp_path, lambda scope: DiagnosticModel())
     try:
         app = await host.application("one")
         session = await app.create_session("create", "prompt")
-        assert session.tools == tuple(sorted(CORE_TOOLS))
-        # Replaying the same request_id is idempotent and keeps the frozen grant.
+        # Standard engine drops delegation tools it cannot execute.
+        assert set(session.tools) == ALL_BUILTIN_TOOLS - {
+            "delegate_task", "check_delegation", "merge_delegations"
+        }
         replay = await app.create_session("create", "prompt")
         assert replay.id == session.id and replay.tools == session.tools
         explicit = await app.create_session("explicit", "prompt", ("read",))
         assert explicit.tools == ("read",)
-        research = await app.create_session(
-            "research", "prompt", engine="deep", harness="research"
+        deep = await app.create_session(
+            "deep", "prompt", engine="deep", harness="research_web"
         )
-        assert set(research.tools) == set(READ_ONLY_CORE)
-        with pytest.raises(DomainError, match="Research harness cannot receive mutating tools"):
-            await app.create_session(
-                "bad-research", "prompt", engine="deep", harness="research",
-                extensions=("save_memory",),
-            )
+        assert deep.harness == "unified"
+        assert set(deep.tools) == ALL_BUILTIN_TOOLS
+        assert set(WEB_TOOLS) <= set(deep.tools)
+        assert set(MUTATING_TOOLS) <= set(deep.tools)
     finally:
         await host.close()
 
 
-async def test_research_web_session_is_read_only_even_with_explicit_tools(tmp_path):
+async def test_legacy_research_harness_keeps_deep_engine_and_all_tools(tmp_path):
     host = ProjectHost(tmp_path / "state", tmp_path, lambda scope: DiagnosticModel())
     try:
         app = await host.application("web")
-        # HTTP / desktop omit `tools`: backend derivation must stay read-only here.
-        web = await app.create_session("web", "prompt", engine="deep", harness="research_web")
-        assert web.harness == "research_web"
-        assert set(web.tools) == set(READ_ONLY_CORE)
-        assert set(WEB_TOOLS) <= set(web.tools)
-        assert not set(web.tools) & MUTATING_TOOLS
-        # An explicit grant cannot smuggle write/command tools into a research harness.
-        with pytest.raises(DomainError, match="Research harness cannot receive mutating tools"):
-            await app.create_session(
-                "web-write", "prompt", ("bash",), engine="deep", harness="research_web"
-            )
-        with pytest.raises(DomainError, match="Research harness cannot receive mutating tools"):
-            await app.create_session(
-                "web-memory", "prompt", engine="deep", harness="research_web",
-                extensions=("save_memory",),
-            )
+        web = await app.create_session("web", "prompt", engine="deep", harness="research")
+        assert web.harness == "unified"
+        assert set(web.tools) == ALL_BUILTIN_TOOLS
         with pytest.raises(DomainError, match="Specialized harness requires Deep engine"):
-            await app.create_session("web-standard", "prompt", harness="research_web")
+            await app.create_session("web-standard", "prompt", harness="research")
     finally:
         await host.close()

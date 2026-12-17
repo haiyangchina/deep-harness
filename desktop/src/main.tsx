@@ -358,7 +358,8 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
     setImages(result.images)
     if (result.error) report(result.error)
   }
-  const codingReport = status?.session.harness === 'coding' && latest?.status === 'completed'
+  const taskReport = ['coding', 'unified'].includes(status?.session.harness ?? '') &&
+    latest?.status === 'completed'
     ? readCodingReport(latest.result)
     : null
   const running = status?.active_admissions.some(a => ['queued', 'started', 'waiting_approval'].includes(a.status))
@@ -379,8 +380,8 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
     (workspacePhase === 'workspace.preparing' || workspacePhase === 'workspace.baseline')
   const retryWorkspace = interrupted?.generation === 0 &&
     /^Workspace preparation stopped \[(workspace_busy|workspace_timeout)\]$/.test(interrupted.result ?? '')
-  const retrySummary = status?.session.harness === 'coding' && !status?.job_id &&
-    /^部分结果 \[(coding_finalization|coding_finalization_timeout|coding_finalization_tool_request)\]/.test(interrupted?.result ?? '')
+  const retrySummary = ['coding', 'unified'].includes(status?.session.harness ?? '') && !status?.job_id &&
+    /^部分结果 \[(coding_finalization|coding_finalization_timeout|coding_finalization_tool_request|budget_exhausted)\]/.test(interrupted?.result ?? '')
   const workspaceAction = (admissionId: string, action: 'retry-workspace' | 'retry-summary') =>
     void perform(async () => {
       await workspaceApi(`/runs/${admissionId}/${action}`, 'POST')
@@ -525,7 +526,7 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
             .filter(message => message.image_ids?.length || (message.content !== '' && message.content !== null))
             .map((message, index) => {
               const reportText = message.role === 'assistant' ? readReportText(message.content) : null
-              if (codingReport && latest && message.role === 'assistant' &&
+              if (taskReport && latest && message.role === 'assistant' &&
                   message.id.startsWith(`${latest.id}:`)) {
                 return null
               }
@@ -559,68 +560,68 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
               <div className="message-content"><ReplyMarkdown text={latest.text} /></div>
             </article>
           )}
-          {codingReport && (
+          {taskReport && (
             <article className="message assistant">
               <div className="message-role">编码执行结果</div>
               <div className="message-content">
-                {codingReport.report_status === 'unavailable' && <p>未取得可用答复。以下为执行证据。</p>}
-                {codingReport.report_status === 'markdown' && <p>已保留模型答复。验收与变更以执行记录为准。</p>}
-                <ReportBody body={codingReport} />
-                {codingReport.execution_evidence.verification && (
+                {taskReport.report_status === 'unavailable' && <p>未取得可用答复。以下为执行证据。</p>}
+                {taskReport.report_status === 'markdown' && <p>已保留模型答复。验收与变更以执行记录为准。</p>}
+                <ReportBody body={taskReport} />
+                {taskReport.execution_evidence.verification && (
                   <p>
-                    {verificationLabels[codingReport.execution_evidence.verification.status]}
-                    {codingReport.execution_evidence.verification.receipt && (
-                      <> · <code>{codingReport.execution_evidence.verification.receipt.command}</code></>
+                    {verificationLabels[taskReport.execution_evidence.verification.status]}
+                    {taskReport.execution_evidence.verification.receipt && (
+                      <> · <code>{taskReport.execution_evidence.verification.receipt.command}</code></>
                     )}
                   </p>
                 )}
-                {codingReport.execution_evidence.workspace &&
-                  codingReport.execution_evidence.workspace.status !== 'unavailable' && (
+                {taskReport.execution_evidence.workspace &&
+                  taskReport.execution_evidence.workspace.status !== 'unavailable' && (
                   <details>
-                    <summary>工作区观测差异 · {codingReport.execution_evidence.workspace.files.length} 个文件</summary>
-                    {!codingReport.execution_evidence.workspace.isolated && (
+                    <summary>工作区观测差异 · {taskReport.execution_evidence.workspace.files.length} 个文件</summary>
+                    {!taskReport.execution_evidence.workspace.isolated && (
                       <p>当前目录的差异可能包含同时发生的外部修改。</p>
                     )}
-                    {codingReport.execution_evidence.workspace.status !== 'observed' && (
+                    {taskReport.execution_evidence.workspace.status !== 'observed' && (
                       <p>工作区快照不完整。</p>
                     )}
-                    <ul>{codingReport.execution_evidence.workspace.files.map(file => (
+                    <ul>{taskReport.execution_evidence.workspace.files.map(file => (
                       <li key={file.path}>{fileChangeLabels[file.status]} <code>{file.path}</code></li>
                     ))}</ul>
-                    {codingReport.execution_evidence.workspace.diff_truncated && <p>文本差异仅包含可捕获的部分。</p>}
-                    {codingReport.execution_evidence.workspace.diff && (
-                      <pre className="coding-diff">{codingReport.execution_evidence.workspace.diff}</pre>
+                    {taskReport.execution_evidence.workspace.diff_truncated && <p>文本差异仅包含可捕获的部分。</p>}
+                    {taskReport.execution_evidence.workspace.diff && (
+                      <pre className="coding-diff">{taskReport.execution_evidence.workspace.diff}</pre>
                     )}
                   </details>
                 )}
-                {codingReport.execution_evidence.workspace?.diff && latest && <button
+                {taskReport.execution_evidence.workspace?.diff && latest && <button
                   onClick={() => void perform(() => downloadResource(
                     resourcePath(`/runs/${latest.id}/diff`), 'coding-task.diff'
                   ))}>下载差异</button>}
-                {Boolean(codingReport.execution_evidence.delegations?.length) && (
+                {Boolean(taskReport.execution_evidence.delegations?.length) && (
                   <details>
-                    <summary>子 Agent · {codingReport.execution_evidence.delegations?.length}</summary>
-                    <ul>{codingReport.execution_evidence.delegations?.map(child => (
+                    <summary>子 Agent · {taskReport.execution_evidence.delegations?.length}</summary>
+                    <ul>{taskReport.execution_evidence.delegations?.map(child => (
                       <li key={child.id}>{child.kind === 'coding' ? '实现' :
                         child.kind === 'review' ? '审查' : '调查'} · {child.status}</li>
                     ))}</ul>
                   </details>
                 )}
-                {Boolean(codingReport.execution_evidence.plan?.length) && (
+                {Boolean(taskReport.execution_evidence.plan?.length) && (
                   <details><summary>任务计划</summary>
-                    <ul>{codingReport.execution_evidence.plan?.map((item, index) => (
+                    <ul>{taskReport.execution_evidence.plan?.map((item, index) => (
                       <li key={index}>{item.content} · {item.status}</li>
                     ))}</ul>
                   </details>
                 )}
-                {(!codingReport.execution_evidence.workspace?.isolated ||
-                  codingReport.execution_evidence.workspace.status === 'unavailable') &&
-                  codingReport.execution_evidence.files.length > 0 && (
-                  <ul>{codingReport.execution_evidence.files.map(file => (
+                {(!taskReport.execution_evidence.workspace?.isolated ||
+                  taskReport.execution_evidence.workspace.status === 'unavailable') &&
+                  taskReport.execution_evidence.files.length > 0 && (
+                  <ul>{taskReport.execution_evidence.files.map(file => (
                     <li key={file.path}>已修改 <code>{file.path}</code></li>
                   ))}</ul>
                 )}
-                {codingReport.execution_evidence.workspace?.isolated && sessionId && (
+                {taskReport.execution_evidence.workspace?.isolated && sessionId && (
                   <>
                     {!server && <TaskDelivery key={latest?.id} sessionId={sessionId} />}
                     <button onClick={() => void perform(() => downloadResource(
@@ -628,8 +629,8 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
                     ))}>下载任务变更包</button>
                   </>
                 )}
-                {codingReport.execution_evidence.commands.length > 0 && (
-                  <ul>{codingReport.execution_evidence.commands.map(command => (
+                {taskReport.execution_evidence.commands.length > 0 && (
+                  <ul>{taskReport.execution_evidence.commands.map(command => (
                     <li key={command.receipt_id}>
                       {command.purpose === 'reproduce' ? '复现 · ' :
                         command.purpose === 'verify' ? '验收 · ' : ''}

@@ -5,8 +5,18 @@ from pathlib import Path
 from typing import Literal
 
 PermissionMode = Literal["ask", "auto", "full"]
-Harness = Literal["general", "coding", "research", "research_web"]
+Harness = Literal["general", "coding", "research", "research_web", "unified"]
 WorkspaceMode = Literal["in_place", "worktree", "copy", "auto"]
+
+
+def is_coding_like(harness: str) -> bool:
+    """Whether a harness runs the coding task path (workspace, reports, retry).
+
+    ``unified`` is the only harness exposed to new sessions; it reuses the
+    full coding execution path. The legacy ``coding`` name is kept as an alias
+    for existing callers and for internal sub-agent kinds.
+    """
+    return harness in {"coding", "unified"}
 
 
 class DomainError(Exception):

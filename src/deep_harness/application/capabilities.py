@@ -12,7 +12,7 @@ backend policy, HTTP manifest, CLI and desktop UI all read one description.
 from dataclasses import asdict, dataclass
 from typing import Literal
 
-from deep_harness.application.harness_spec import HARNESSES, spec_for
+from deep_harness.application.harness_spec import HARNESSES, PUBLIC_HARNESSES, spec_for
 from deep_harness.application.harness_spec import manifest as harness_manifest
 from deep_harness.domain.models import DomainError
 
@@ -59,8 +59,11 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
     CapabilitySpec(
         key="file_read",
         label="文件读取与检索",
-        description="读取工作区文件、递归列出目录、按字面文本搜索符号、生成仓库符号地图。",
-        tools=("read", "list_files", "search_files", "repo_map"),
+        description=(
+            "读取工作区文件、递归列出目录、按字面/正则搜索、生成仓库符号地图，"
+            "使用 context_pack 打包多文件证据并按需加载技能正文。"
+        ),
+        tools=("read", "list_files", "search_files", "repo_map", "context_pack", "load_skill"),
         tier="core",
         risk="read",
         approval_hint="工作区内只读访问免批准；工作区外与敏感路径按批准模式处理。",
@@ -73,6 +76,15 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         tier="core",
         risk="write",
         approval_hint="按批准模式逐次确认；覆盖已有文件需要 expected_sha256。",
+    ),
+    CapabilitySpec(
+        key="task_control",
+        label="任务计划与进度",
+        description="在会话内维护任务计划步骤、证据与阻塞原因，供续跑与完成前检查使用。",
+        tools=("task_plan",),
+        tier="core",
+        risk="read",
+        approval_hint="只修改本会话任务台账，不写工作区、不产生外部副作用。",
     ),
     CapabilitySpec(
         key="command_exec",
@@ -123,7 +135,18 @@ CODING_SESSION_TOOLS = (
     "read_files",
     "merge_delegations", "code_navigation",
 )
-CAPABILITY_VERSION = 2
+CAPABILITY_VERSION = 4
+
+# Full built-in tool set granted to every session. Kept as a literal here to
+# avoid a circular import (tools.py imports READ_ONLY_SCOPES from this module).
+# tests/test_capabilities.py asserts this equals set(tools.TOOL_ARGUMENTS).
+ALL_BUILTIN_TOOLS: frozenset[str] = frozenset({
+    "read", "write", "edit", "apply_patch", "bash", "list_files", "read_files",
+    "search_files", "project_instructions", "symbols", "code_navigation",
+    "save_memory", "repo_map", "delegate_task", "check_delegation",
+    "merge_delegations", "web_search", "web_fetch", "web_extract", "web_research",
+    "context_pack", "task_plan", "load_skill",
+})
 
 # Harness names and tier attributes come from harness_spec, the single source of
 # truth. derive_grants(), session creation, CLI and HTTP all enforce the same rule.
@@ -225,8 +248,8 @@ PERMISSION_MODES: tuple[PermissionModeSpec, ...] = (
 
 HARD_BOUNDARIES: tuple[str, ...] = (
     "运行状态目录对所有档位一律拒绝，full 也不例外",
-    "full 不授予会话未启用的工具，research / research_web 不因 full 获得写入或命令",
-    "工具授权在创建会话时冻结，切换模式不改写历史消息或模型快照",
+    "所有会话授予同一份完整内置工具集，不再有只读研究档位；权限批准是唯一的安全边界",
+    "工具集在创建会话时固定为全集；切换批准模式不改写历史消息或模型快照",
     "未知执行结果不自动重试，子任务继承受限交集",
     "批准记录按调用与参数 digest 独立保存，复用只在同一轮任务内按作用域生效",
     "联网返回的网页正文一律作为不可信证据，不进入系统提示或长期记忆；私有网络地址默认拒绝",
@@ -265,32 +288,23 @@ def permission_policy() -> dict:
 
 
 def derive_grants(harness, extensions=(), mcp_tools=()):
-    """Derive the frozen tool grant for a new session.
+    """Derive the tool grant for a new session.
 
-    Harnesses are a contract, not a user preference: every read-only harness
-    receives only read-only core tools. ``full`` is an approval mode and never
-    grants tools that were not enabled here. All harnesses now run on the single
-    deepagents kernel, so delegation availability is a harness-tier property
-    (declared in HarnessSpec) rather than an engine switch.
+    Every harness now grants the same complete built-in tool set: there are no
+    read-only tiers and tool selection is not a user choice. Safety is enforced
+    by the approval policy and path boundaries, not by withholding tools.
+    ``mcp_tools`` are added only when explicitly configured for the workspace.
     """
-    spec = spec_for(harness)
-    read_only = spec.read_only
-    granted = set(READ_ONLY_CORE if read_only else CORE_TOOLS)
-    if harness == "coding":
-        granted.update(CODING_SESSION_TOOLS)
-    requested = list(extensions) + list(mcp_tools)
-    for name in requested:
-        if name.startswith("mcp__"):
-            parts = name.split("__", 2)
-            if len(parts) != 3 or not parts[1] or not parts[2]:
-                raise DomainError("mcp_not_found", "MCP tool name must be mcp__server__tool")
-        elif name not in EXTENSION_TOOLS:
-            raise DomainError("tool_denied", f"Unknown extension capability: {name}")
-        if read_only and name in MUTATING_EXTENSIONS:
-            raise DomainError("tool_denied", "Research harness cannot receive mutating tools")
+    granted = set(ALL_BUILTIN_TOOLS)
+    for name in mcp_tools or ():
+        if not name.startswith("mcp__"):
+            raise DomainError("tool_denied", "MCP tools must use the mcp__server__tool form")
+        parts = name.split("__", 2)
+        if len(parts) != 3 or not parts[1] or not parts[2]:
+            raise DomainError("mcp_not_found", "MCP tool name must be mcp__server__tool")
         granted.add(name)
-    if "delegate_task" in granted:
-        granted.add("check_delegation")
+    # ``extensions`` is accepted for wire compatibility but ignored: every
+    # built-in capability is already in the full set.
     return tuple(sorted(granted))
 
 
@@ -312,8 +326,9 @@ def manifest():
         ],
         "core_tools": list(CORE_TOOLS),
         "read_only_core": list(READ_ONLY_CORE),
-        "harnesses": list(HARNESSES),
-        "read_only_harnesses": sorted(READ_ONLY_HARNESSES),
+        "all_builtin_tools": sorted(ALL_BUILTIN_TOOLS),
+        "harnesses": list(PUBLIC_HARNESSES),
+        "read_only_harnesses": [],
         "extensions": list(EXTENSION_TOOLS),
         "coding_session_tools": list(CODING_SESSION_TOOLS),
         "access_scopes": permission_policy()["access_scopes"],

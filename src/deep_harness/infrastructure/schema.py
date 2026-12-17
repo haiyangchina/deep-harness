@@ -2,6 +2,7 @@
 
 from sqlalchemy import (
     JSON,
+    CheckConstraint,
     Column,
     Float,
     ForeignKey,
@@ -102,6 +103,11 @@ job_stage_attempts = Table(
     Column("attempt", Integer, primary_key=True),
     Column("session_id", ForeignKey("sessions.id"), nullable=False, unique=True),
     Column("limits", JSON, nullable=False),
+    Column("status", String, nullable=False, server_default="attached"),
+    Column("failure_fingerprint", String),
+    Column("continuation_reason", Text),
+    Column("started_at", Float),
+    Column("ended_at", Float),
     ForeignKeyConstraint(["job_id", "position"], ["job_stages.job_id", "job_stages.position"]),
 )
 delegation_tool_receipts = Table(
@@ -180,6 +186,7 @@ model_receipts = Table(
     Column("admission_id", String, nullable=False),
     Column("request_hash", String, nullable=False),
     Column("response", JSON, nullable=False),
+    Column("kind", String, nullable=False, server_default="main"),
 )
 session_policies = Table(
     "session_policies",
@@ -210,7 +217,13 @@ context_heads = Table(
     Column("revision", Integer, nullable=False),
     Column("dropped_ids", JSON, nullable=False),
     Column("summary", Text, nullable=False),
-    Column("summary_version", Integer, nullable=False, server_default="1"),
+    Column("summary_version", Integer, nullable=False, server_default="2"),
+    Column("policy_version", String, nullable=False, server_default="kernel-v3"),
+    Column("compaction_level", String),
+    Column("summary_json", JSON),
+    Column("summary_digest", String),
+    Column("facts_digest", String),
+    Column("updated_at", Float),
 )
 context_archives = Table(
     "context_archives",
@@ -267,4 +280,82 @@ memory_candidates = Table(
     Column("content", Text, nullable=False),
     Column("status", String, nullable=False),
     Column("created_at", Text, nullable=False),
+)
+
+context_compactions = Table(
+    "context_compactions",
+    metadata,
+    Column("id", String, primary_key=True),
+    Column("session_id", ForeignKey("sessions.id"), nullable=False),
+    Column("revision", Integer, nullable=False),
+    Column("admission_id", String),
+    Column("level", String, nullable=False),
+    Column("reason", String, nullable=False),
+    Column("policy_version", String, nullable=False),
+    Column("tokens_before", Integer, nullable=False),
+    Column("tokens_after", Integer, nullable=False),
+    Column("estimated", Integer, nullable=False, server_default="1"),
+    Column("archived_messages", Integer, nullable=False, server_default="0"),
+    Column("summary_digest", String),
+    Column("facts_digest", String),
+    Column("summary_json", JSON),
+    Column("created_at", Float, nullable=False),
+    UniqueConstraint("session_id", "revision"),
+)
+task_states = Table(
+    "task_states",
+    metadata,
+    Column("id", String, primary_key=True),
+    Column("job_id", ForeignKey("jobs.id"), nullable=True),
+    Column("session_id", ForeignKey("sessions.id"), nullable=True),
+    Column("status", String, nullable=False, server_default="active"),
+    Column("goal", Text, nullable=False),
+    Column("acceptance", JSON, nullable=False),
+    Column("plan", JSON, nullable=False),
+    Column("facts", JSON, nullable=False),
+    Column("revision", Integer, nullable=False, server_default="0"),
+    Column("created_at", Float, nullable=False),
+    Column("updated_at", Float, nullable=False),
+    CheckConstraint(
+        "(job_id IS NOT NULL) + (session_id IS NOT NULL) = 1",
+        name="ck_task_states_owner",
+    ),
+)
+task_step_attempts = Table(
+    "task_step_attempts",
+    metadata,
+    Column("task_id", ForeignKey("task_states.id"), primary_key=True),
+    Column("step_id", String, primary_key=True),
+    Column("attempt", Integer, primary_key=True),
+    Column("admission_id", String),
+    Column("session_id", String),
+    Column("status", String, nullable=False),
+    Column("reason", Text),
+    Column("failure_fingerprint", String),
+    Column("evidence", JSON),
+    Column("started_at", Float, nullable=False),
+    Column("ended_at", Float),
+)
+schedules = Table(
+    "schedules",
+    metadata,
+    Column("id", String, primary_key=True),
+    Column("target_type", String, nullable=False),
+    Column("target_id", String, nullable=False),
+    Column("text", Text, nullable=False),
+    Column("spec", JSON, nullable=False),
+    Column("enabled", Integer, nullable=False, server_default="1"),
+    Column("last_fire", Float),
+    Column("next_fire", Float),
+    Column("created_at", Float, nullable=False),
+    Column("updated_at", Float, nullable=False),
+    CheckConstraint("target_type IN ('session','job')", name="ck_schedules_target_type"),
+)
+schema_migrations = Table(
+    "schema_migrations",
+    metadata,
+    Column("version", Integer, primary_key=True),
+    Column("checksum", String, nullable=False),
+    Column("applied_at", Float, nullable=False),
+    Column("backup_path", Text),
 )

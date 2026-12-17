@@ -3,7 +3,7 @@
 import asyncio
 import json
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 
 from deep_harness.domain.models import DomainError
 from deep_harness.infrastructure import schema as s
@@ -17,7 +17,9 @@ async def usage_totals(store, session_id, admission_id=None):
     usage = s.model_receipts.c.response["usage"]
     query = (
         select(
-            func.count().label("model_calls"),
+            func.coalesce(
+                func.sum(case((s.model_receipts.c.kind == "main", 1), else_=0)), 0
+            ).label("model_calls"),
             func.coalesce(func.sum(usage["input_tokens"].as_integer()), 0).label("input_tokens"),
             func.coalesce(func.sum(usage["output_tokens"].as_integer()), 0).label("output_tokens"),
             func.coalesce(func.sum(usage["total_tokens"].as_integer()), 0).label("total_tokens"),

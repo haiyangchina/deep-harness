@@ -1,4 +1,4 @@
-# v1.2.0 开发状态
+# v1.2.1 开发状态
 
 ## Coding Agent 优化
 
@@ -31,7 +31,7 @@
 - 编码任务支持在模型和工具边界暂停与继续。项目验收命令由用户固定时，成功记录须匹配该命令和任务版本。未取得匹配回执时，宿主验证图在最终报告前请求授权执行。本地代码导航支持受信配置的 Python、TypeScript LSP 和有界回退。目前每次请求独立启动服务器，协议测试使用可重复的替身服务，长周期真实模型质量基准仍待积累。
 - 变更包以内容摘要标识。Web 导出、桌面和 CLI 导入均校验清单和文件内容，应用与撤销由 LangGraph 交付步骤调用耐久写入台账。部分写入可逐文件核对，核对不会重新执行写入。部署边界继续禁止 Web 直接回写宿主项目。
 - 桌面开发进程支持用户显式启动、日志、停止与超时。正常关闭 Profile 会清理受管进程，异常退出后未知状态不会自动重启，仍需手动核对。
-- 长任务使用分阶段预算、独立会话和模型调用槽。阶段可要求最后一次独立验收命令。通用 DAG 和常驻调度尚未交付。
+- 长任务使用分阶段预算、独立会话和模型调用槽。阶段可要求最后一次独立验收命令。通用 DAG 和常驻调度已于 v1.2.1 落地（见下文）。
 - Pi 搜索为实验集成。Profile 复用 Node 工作进程，公网供应商可用性须独立验证。研究只读范围覆盖内置工具，显式 MCP 的行为由服务实现决定。
 - 本地 Shell 以当前系统用户权限运行。Web Shell 仅在部署者配置 Docker 的工作区开放。
 - 离线测试使用专用 Conda Python 3.12 和临时状态。真实模型、公网后端及全新 Windows 便携包验收独立执行。
@@ -184,3 +184,94 @@ A2A 外部 Agent 协作、多模型智能路由与提示缓存尚未实现（本
 - 版本号保持 v1.2.0（本轮为贯通增强，未再做版本升级）。测试基线由 488 升至 498 passed / 3 skipped。
 - 新增配置键在 `orchestration`（strict_summaries / verification_enabled）；hooks/plan/rewind 沿用既有配置段。所有新行为默认关闭或需显式参数，不改变既有结果形态与工具清单。
 - 未做：Hook 的 PreModel/Stop 派发、对抗验证自动二次模型检查、plan 只读探索执行闭环、RuntimeState 完全替代图状态、rewind 增量差分——均为明确的 parity 缺口。
+
+## v1.2.0 项目分析预算失败修复（Deep 收尾与循环检测）
+
+桌面端一次 coding 分析任务以 `部分结果 [budget_exhausted]。未生成完整答复。` 结束并暂停后续输入。事件链为 `正在执行工具 · bash → 工具未完成 → 正在汇总证据 → message.committed → execution.interrupted`：收尾回复已经生成并落库，但随后被预算守卫推翻。终态 504 passed / 3 skipped（3 项显式 Docker smoke），ruff 全绿，桌面已重新 `npm run build`。版本号保持 v1.2.0（功能修复，非版本变更）。
+
+### 根因
+
+- `runtime/guard.py` 的 `HarnessGuardMiddleware._call` 在 85% 预算阈值触发 `closing=True` 后，仍执行调用前与回执保存后的硬预算检查。累计探索 token 一旦越过 `execution.max_run_tokens`，已提交的收尾回执被 `budget_exhausted` 覆盖，`HarnessRuntime.run()` 转为 `partial_coding_result("budget_exhausted")` → `interrupted` → 桌面「有输入未正常完成」。`runtime/standard.py::_finalize` 原本就用 `enforce_budget=False`，两条引擎的收尾语义不一致。
+- 循环检测不对该任务生效：`exploration_exhausted()` 仅在 `focused_coding_turn()` 为真时执行，而「检查失败原因并给出修改方案」含 `_ACTION` 词（修改）；其批次指纹也要求参数完全相同。模型因此反复 `read ARCHITECTURE.md`（不同 offset）直至预算耗尽。v1.2.0 新增的 `runtime/loops.py` 只接入了 Standard，未接入 Deep guard，且 `read_saturation` 只数不同路径，抓不到同一文件重复读取。
+
+### 修改
+
+- `runtime/loops.py` 新增 `repeated_read()`：单轮内同一路径连续多次读取即报 `repeated_read`，遇到写操作重置（避免误判 read→edit→read）；加入 `detect_loops()`，由 `loops.repeated_read_threshold`（默认 5）控制。
+- `runtime/guard.py` 新增 `coding_loop_signal()`，对所有 coding 轮次运行连续重复批次、路径振荡与重复读取检测，只有宽口径的 `read_saturation` 保留给 focused 分析轮。接入 `closing` 判定，不再依赖 `_ANALYSIS`/`focused`。
+- `runtime/guard.py` 的两处硬预算检查在 `closing=True` 时跳过，与 Standard 的 `enforce_budget=False` 对齐；收尾调用仍受 `harness_report.finalization_output_tokens` 与 `finalization_timeout_seconds` 约束，且 `tools=[]`（不能继续调用工具）。
+- `runtime/standard.py` 也传入 `repeated_read_threshold`，两引擎检测口径一致。
+- 已有 `[budget_exhausted]` 部分结果的恢复：`bootstrap.retry_summary` 白名单与桌面 `retrySummary` 正则加入该前缀；`claim_summary_retry` 仍要求存在 `phase=finalizing` 的 `model.started` 事件且无 dispatched effect，才允许「仅重试汇总」。
+- 新增 `tests/test_coding_budget_finalization.py`（3 项集成测试：重复读取提前收尾、收尾回复跨越硬预算仍 completed、预算中断可仅重试汇总）与 `tests/test_loops.py` 3 项直接检测测试。
+
+### Parity 缺口
+
+- `repeated_read` 只看单一路径的连续读取，不同文件交替读取的环形循环仍依赖 `read_saturation`（仅 focused 轮启用）。
+- 收尾预算豁免适用于所有 coding 引擎收尾调用；若模型在收尾阶段仍请求工具，仍按 `coding_finalization_tool_request` 中断，不做二次重试。
+- 桌面「仅重试汇总」对 `[budget_exhausted]` 生效的前提是该次运行确实进入过 finalizing 阶段；在探索阶段直接耗尽预算的运行仍提示新建会话。
+
+## v1.2.0 统一对话模式（取消任务类型与只读研究）
+
+按用户要求把四种任务类型合并为单一 `unified` 档位：桌面不再显示任务类型下拉与工具勾选，所有新会话默认获得全部 20 个内置工具，模型按任务提示词自行选择工具。版本号保持 v1.2.0。终态 508 passed / 3 skipped（Docker smoke），ruff 全绿，桌面 `npm run build` 成功。
+
+### 修改
+
+- `domain/models.py` 新增 `Harness="unified"` 与 `is_coding_like()`；`harness_spec.py` 新增 `SPECS["unified"]`、`PUBLIC_HARNESSES=("unified",)`、`normalize_harness()`（旧档位归一化，`general` 保留为诊断逃生口）。
+- `capabilities.py` 新增 `ALL_BUILTIN_TOOLS`（20 个内置工具的字面集合，避免与 tools.py 循环导入），`derive_grants()` 对所有档位返回全集；`manifest()` 只发布 `unified`，更新硬边界文案。无只读研究档位。
+- `bootstrap.py` / `instance.py` / `api.py` / `console.py` / `web.py`：会话创建统一归一化；工作区与验收命令 gate 用 `is_coding_like()`；Standard 引擎剔除委派工具；无聊天模型的诊断后端在未显式指定档位时回退 Standard；`WebSession` 默认 `unified`。
+- `runtime/deep.py` / `guard.py`：20+ 处 `harness == "coding"` 改为 `is_coding_like()`；`harnesses.py` 新增 `GUIDES["unified"]`（本地分析/联网研究/实现三套策略 + 容错报告）。
+- 桌面 `components.tsx` 删除任务类型、工具勾选与扩展开关，`main.tsx` 报告卡片中性化并支持 unified；`protocol.ts` 增加 `all_builtin_tools`。
+- 新增 `tests/test_unified_harness.py`，改写 `test_capabilities.py` 等旧契约测试。
+
+### Parity 缺口
+
+- 权限批准仍是逐项确认的同步流程；全集工具会让分析类任务在模型误触写工具时弹出批准提示，靠提示词而非工具集约束。
+- MCP 工具仍需 Profile 配置并显式授予，未随内置全集自动开放。
+- `general`+Standard 路径仅为诊断兼容保留；若未来移除 diagnostic 后端，可一并删除该分支。
+
+
+## v1.2.1 上下文工程、长任务与大项目代码读取落地（设计文档 Final v2）
+
+按 `CONTEXT_LONGTASK_DESIGN.md`（Final v2，已锁定 4 项默认决策 + clean cut 不兼容历史）完整落地三个工作包，版本号升至 v1.2.1。终态 529 passed / 3 skipped（3 项显式 Docker smoke），`ruff check src tests` 全绿。注意本轮为 clean cut：旧状态目录（schema 12 及更早、会话快照 v4、`persisted-v2`、旧搜索游标与旧摘要格式）启动时明确拒绝，不做自动迁移或兼容。
+
+### A 上下文工程
+
+- 新增 `domain/context_policy.py` 纯函数内核（`CONTEXT_KERNEL_VERSION = "kernel-v3"`，删除 `CONTEXT_POLICY` / `persisted-v2`）与 `runtime/context_kernel.py`；重写 `runtime/context.py` 为 `ContextProjector` 门面，读写 `context_heads` 并在单事务提交 L3/L4。L0 原样、L1 骨架化、L2 证据账本（`COMPACTED_TOOL_TEXT`）为请求期投影，L3 整轮归档（`keep_recent_turns`）、L4 显式 reset/续接持久化 `context_heads`（`revision+1`、`policy_version=kernel-v3`、`compaction_level`、`summary_json`）、`context_archives`、`context_compactions` 与 `context.compacted` / `context.reset` 事件。
+- Token 预算公式 `effective = max(1, int((window - output_reserve) * token_budget_ratio))`，`soft` / `compact` 阈值比例校验 `soft_ratio < compact_ratio <= 1.0`；`context.max_context_characters=0` 表示仅用 token 预算。Summary V2 默认 `extractive`，`hybrid` 为显式可选并带缓存与失败回退。
+- `PinnedBlock.message()` 固定块以 `role="system"` 参与前缀装配（顺序 `summary` → `pinned_blocks` → `history`），静态前缀按摘要指纹计量并记录 `context.prefix`（`CacheMeter`）。
+- 新增 `load_skill` 工具：分层提示 `render_prompt_layered()` 仅注入技能 tier-1 元数据与 memories，正文按需加载；`ContinuationPackage.render_bounded` 提供有界续接包。
+- API：`GET /sessions/{id}/context`、`POST /sessions/{id}/compact`、`POST /sessions/{id}/continue`、`GET /sessions/{id}/task`；CLI `context` / `compact`。
+
+### B 长任务
+
+- schema 13 新增 `task_states`、`task_step_attempts`、`schedules` 等表；`migrations.py` 前向迁移框架以显式 `BEGIN IMMEDIATE` 单事务执行每步（失败整体回滚 DDL/版本/审计）。旧状态目录拒绝，空目录直接初始化 schema 13。
+- `application/tasks.py` + `infrastructure/tasks.py` 提供 `TaskService` 与 `task_plan` 工具；步骤完成需带 `evidence_refs`，否则 `task_evidence_missing`。`runtime/stop_gate.py` 的 `StopGate` 默认启用，仅在存在 Task Ledger 或配置 `verification_command` 时拦截未完成步骤/未运行或失败验收（作业阶段会计豁免，由 `JobService` 兜底）。
+- 作业阶段交接改为 `ContinuationPackage`（取代 250 字 `handoff_summary_chars`），attempt 编号递增，预算软阈值经 `continuation.py` 触发 handoff（`run.handoff` 事件、`job_stage_attempts.status='handoff'`）。`retry_stage` 支持失败指纹与 `force=true`（不可越过 job 硬预算与未决 `dispatched` effect）。
+- Job DAG 支持显式 `depends_on`（自环/越界/环校验为 `ValidationError`），`advance()` 以各前序阶段 `verified()` 结果计算就绪集合。`schedules` 表 + `ScheduleService` 宿主调度循环支持周期触发、missed/skip 记录 `schedule.skipped`、overlap 跳过；REST 暴露 schedules CRUD。
+
+### C 大项目代码读取
+
+- 独立 `WorkspaceIndex`（SQLite，`<profile_home>/index/<hash>.sqlite3`，`WORKSPACE_INDEX_VERSION=1`，仅存索引不存源码，损坏时关闭连接并改名/重建）；`archives.py` 强制排除 `index/`。`open_index` / `shared_index` 支持 fresh/refreshing/unavailable/stale 状态与增量刷新。
+- `search_files` v2：流式 ripgrep、仅接受 v2 游标（拒绝旧格式为 `search_cursor_invalid`）、支持 `case_sensitive/mode/include/exclude/prefer/context_lines/backend/rank_reason`。`symbols` 接到索引并保留基于 position/offset v2 游标的 Python 回退分页。`repo_map` / `symbols` 支持 `focus_paths`、`max_tokens`。
+- 新增 `context_pack` 工具（`context.max_snippet_lines` 控制片段，返回 sections/sha256/symbols）；`infrastructure/lsp_pool.py` 提供 LSP 进程池，无服务器时回退文本/语法路径。
+- 读取登记与 `runtime/loops.py` 新检测器：`duplicate_read`、`changed_since_last_read`、`repeated_search`、`no_new_info`、`read_without_progress`；`PROJECT_PROMPT` 同步更新。
+
+### 能力版本、快照与内置工具
+
+- `SCHEMA_VERSION` 12 → **13**；`CAPABILITY_VERSION` 3 → **4**；会话快照 `version=5`；内置工具 20 → **23**（新增 `context_pack`、`load_skill`、`task_plan`，统一授予所有 harness）。
+- 版本号同步：`pyproject.toml`、`src/deep_harness/__init__.py`、`desktop/package.json`、`desktop/package-lock.json`（顶层与 `packages[""]`）、`desktop/README.md`、`README.md`、`ARCHITECTURE.md`、`IMPLEMENTATION_SPEC.md`、`DEVELOPMENT.md`、`AGENTS.md`。未触碰第三方依赖版本（如 `cross-dirname 0.1.0`、`gopd/pvutils 1.2.0`、`filetype 1.2.0`）。
+
+### 新增测试
+
+- `tests/test_migrations.py`（6）：v13 基线、旧目录拒绝且字节不变、未来版本拒绝、合成迁移与失败回滚、缺失步骤。
+- `tests/test_workspace_index.py`（5）：增量刷新与排除规则、无源码列、损坏重建、v2 游标与 v1 拒绝、索引版 symbols/context_pack 与归档排除 `index/`。
+- `tests/test_tasks_and_schedules.py`（5）：Task Ledger 证据要求、Stop Gate 拦截与放行/验收失败、调度触发/overlap/missed 与校验。
+- `tests/test_job_dag.py`（2）：`depends_on` 校验与 DAG 顺序验证。
+- `tests/test_context_api.py`（1）：context/task 视图初始状态与 compact/reset 事件、revision 递增。
+- 桌面端本轮未改动，未执行 `npm run build` / `npm test`。
+
+### Parity 缺口
+
+- LSP 进程池与真实语言服务器长周期运行质量未做实测基准；无服务器时回退路径为文本/语法检索。
+- `hybrid` 摘要依赖模型调用，离线回归仅覆盖确定性的 `extractive` 默认路径与失败回退。
+- 旧状态目录不提供迁移工具，需新建状态目录；工作区索引不进入归档，恢复后按需重建。
+- 调度循环在单 worker 进程内运行；多实例/高可用调度未实现，仍按单实例状态卷边界交付。

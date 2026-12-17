@@ -12,7 +12,6 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from deep_harness.application.atomic_files import ReadArgs, read
 from deep_harness.application.shell import BashArgs, bash
 from deep_harness.bootstrap import ProjectHost
-from deep_harness.domain.models import DomainError
 from deep_harness.runtime.models import LangChainModel
 
 
@@ -277,16 +276,18 @@ async def test_timed_out_shell_effect_is_unknown_and_never_replayed(tmp_path):
         await restarted.close()
 
 
-@pytest.mark.parametrize("harness", ["research", "research_web"])
 @pytest.mark.parametrize("tool", ["write", "edit", "bash"])
-async def test_research_cannot_acquire_mutating_primitives(tmp_path, harness, tool):
+async def test_all_harnesses_can_acquire_mutating_primitives(tmp_path, tool):
+    """No read-only tier remains; approval policy is the only boundary."""
     host = ProjectHost(
         tmp_path / "state", tmp_path, lambda scope: LangChainModel(ScriptModel(calls=[]))
     )
     try:
         app = await host.application("one")
-        with pytest.raises(DomainError, match="Research harness"):
-            await app.create_session("create", "research", (tool,), engine="deep", harness=harness)
+        session = await app.create_session(
+            "create", "analysis", (tool,), engine="deep", harness="unified"
+        )
+        assert session.tools == (tool,)
     finally:
         await host.close()
 

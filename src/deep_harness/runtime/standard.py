@@ -7,7 +7,12 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from pydantic import ValidationError
 
+from deep_harness.application.config import (
+    load_context_settings,
+    load_stop_gate_settings,
+)
 from deep_harness.application.tools import ToolGateway, tool_definitions
+from deep_harness.domain.context_policy import ContextPolicy
 from deep_harness.domain.identity import fingerprint
 from deep_harness.domain.models import DomainError, ToolCall
 from deep_harness.infrastructure.branches import BranchLedger
@@ -16,11 +21,13 @@ from deep_harness.runtime.approval_checkpoint import (
     pause_at_boundary,
     resume_command,
 )
-from deep_harness.runtime.context import ContextProjector
+from deep_harness.runtime.context import ContextProjector, record_projection
+from deep_harness.runtime.continuation import ContinuationController
 from deep_harness.runtime.images import user_message
 from deep_harness.runtime.inference import Inference, usage_totals
 from deep_harness.runtime.loops import detect_loops
 from deep_harness.runtime.state import RuntimeState
+from deep_harness.runtime.stop_gate import StopGate
 from deep_harness.server_config import number, setting
 
 
@@ -66,6 +73,11 @@ class StandardRuntime:
         pause_probe=None,
         executor=None,
         artifacts=None,
+        context_settings=None,
+        frozen_tools=None,
+        stop_gate_settings=None,
+        continuation_settings=None,
+        job_id=None,
     ):
         self.session = session
         self.claim = claim
@@ -78,12 +90,27 @@ class StandardRuntime:
         self.model_lock = model_lock
         self.pause_probe = pause_probe
         self.runtime_state = RuntimeState()
-        self.tool_specs = tool_definitions(
-            session.tools, mcp_bindings
-        )
+        self.policy = ContextPolicy.from_settings(context_settings or load_context_settings())
+        if frozen_tools is not None:
+            self.tool_specs = list(frozen_tools)
+        else:
+            self.tool_specs = tool_definitions(session.tools, mcp_bindings)
         if hasattr(model, "with_tool_specs"):
             self.model = model.with_tool_specs(self.tool_specs)
-        self.context = ContextProjector(store, executions, limits)
+        self.context = ContextProjector(
+            store,
+            executions,
+            limits,
+            policy=self.policy,
+            model=self.model,
+            session=session,
+        )
+        self.stop_gate_settings = stop_gate_settings or load_stop_gate_settings()
+        self.stop_gate = StopGate(self.stop_gate_settings)
+        self.continuation = ContinuationController(continuation_settings)
+        self.job_id = job_id
+        self.delegation_id = None
+        self.verification_command = None
         self.gateway = ToolGateway(
             scope,
             session,
@@ -127,6 +154,10 @@ class StandardRuntime:
                 state["messages"],
                 repeated_threshold=int(number("loops.repeated_batch_threshold")),
                 oscillation_threshold=int(number("loops.path_oscillation_threshold")),
+                repeated_read_threshold=int(number("loops.repeated_read_threshold")),
+                repeated_search_threshold=int(number("loops.repeated_search_threshold")),
+                no_new_info_threshold=int(number("loops.no_new_info_threshold")),
+                no_progress_threshold=int(number("loops.no_progress_threshold")),
             )
             if signal is not None:
                 reason = f"loop:{signal.kind}"
@@ -156,9 +187,7 @@ class StandardRuntime:
 
         runtime = SimpleNamespace(
             store=self.store,
-            session=SimpleNamespace(
-                id=self.session.id, prompt=self.session.prompt, tools=()
-            ),
+            session=SimpleNamespace(id=self.session.id, prompt=self.session.prompt, tools=()),
             claim=self.claim,
             model=self.model,
             artifacts=self.artifacts,
@@ -169,7 +198,9 @@ class StandardRuntime:
             f"{key}:final", final_messages, enforce_budget=False
         )
         response = {
-            **response, "id": f"{key}:final", "role": "assistant",
+            **response,
+            "id": f"{key}:final",
+            "role": "assistant",
             "content": response.get("content", ""),
         }
         return {"messages": [response], "step": state["step"] + 1, "finalizing": True}
@@ -182,36 +213,67 @@ class StandardRuntime:
         early_totals = await usage_totals(self.store, self.session.id, self.claim.admission.id)
         if self._should_finalize(state, early_totals):
             return await self._finalize(state, key)
-        projected = await self.context.project(
+        handoff = await self.continuation.check(
+            self, totals=early_totals, messages=state["messages"]
+        )
+        if handoff is not None:
+            text = await self.continuation.handoff_message(self, handoff)
+            message = {
+                "id": f"{key}:handoff",
+                "role": "assistant",
+                "content": text,
+                "host_generated": True,
+                "handoff": handoff,
+            }
+            return {"messages": [message], "step": state["step"] + 1}
+        projected = await self.context.project_context(
             self.claim,
             self.session.prompt,
             self.tool_specs,
             state["messages"],
             max_context_bytes=getattr(self.model, "context_budget_bytes", None),
         )
-        # Track the stable prompt prefix as first-class runtime state. Dynamic
-        # tool results are appended after this prefix, so its fingerprint is a
-        # cache-health signal rather than a hash of the whole conversation.
-        prefix = fingerprint({"prompt": self.session.prompt, "tools": self.tool_specs})
-        self.runtime_state.observe_prefix(prefix)
-        digest = fingerprint(
-            {
-                "prompt": self.session.prompt,
-                "messages": projected,
-                "tools": self.tool_specs,
-            }
+        await record_projection(
+            self.store, self.executions, self.runtime_state, self.claim, projected
         )
+        digest = projected.digest
         response = await self.receipts.model_result(key, digest)
         if response is None:
             async with self.store.transaction() as conn:
                 await self.executions.assert_claim(conn, self.claim)
             async with self.model_lock or nullcontext():
-                response = await Inference(self).invoke(key, projected)
-            response = {**response, "id": key}
+                response = await Inference(self).invoke(key, projected.messages)
+            response = {**response, "id": key, "role": response.get("role", "assistant")}
             await self.receipts.save_model(self.claim, key, digest, response)
         totals = await usage_totals(self.store, self.session.id, self.claim.admission.id)
         if totals["total_tokens"] > self.limits.max_run_tokens:
             raise DomainError("budget_exhausted", "Per-run token budget exceeded by model output")
+        if not response.get("tool_calls"):
+            gate = await self.stop_gate.evaluate(
+                self, [*state["messages"], response], answer=response.get("content")
+            )
+            if not gate.ok:
+                self.runtime_state.stop_gate_rejections += 1
+                count = self.runtime_state.stop_gate_rejections
+                if count > self.stop_gate_settings.max_rejections:
+                    raise DomainError(
+                        gate.reason or "stop_gate_rejected",
+                        "Stop Gate rejected completion: " + (gate.feedback or gate.reason),
+                    )
+                feedback = {
+                    "id": f"stop-gate:{self.claim.admission.id}:{count}",
+                    "role": "user",
+                    "content": gate.feedback,
+                    "host_generated": True,
+                    "kind": "stop_gate_feedback",
+                }
+                async with self.store.transaction() as conn:
+                    await self.executions.assert_claim(conn, self.claim)
+                    await self.store.append_message(conn, self.claim, feedback)
+                return {
+                    "messages": [response, feedback],
+                    "step": state["step"] + 1,
+                }
         return {"messages": [response], "step": state["step"] + 1}
 
     def runtime_snapshot(self) -> dict:
@@ -337,4 +399,31 @@ class StandardRuntime:
         result = await self.graph.ainvoke(value, config=self.config, durability="sync")
         if result.get("__interrupt__"):
             return interrupt_outcome(result["__interrupt__"], self.claim.admission.generation)
-        return {"status": "completed", "result": result["messages"][-1]["content"]}
+        last = result["messages"][-1]
+        if isinstance(last, dict) and last.get("handoff"):
+            handoff = last["handoff"]
+            try:
+                async with self.store.transaction() as conn:
+                    await self.executions.assert_claim(conn, self.claim)
+                    await self.store.append_event(
+                        conn,
+                        self.session.id,
+                        "run.handoff",
+                        {
+                            "task_id": handoff.get("task_id"),
+                            "job_id": handoff.get("job_id"),
+                            "attempt": handoff.get("attempt"),
+                            "reason": handoff.get("reason", "budget_soft_boundary"),
+                            "next_step": handoff.get("next_step", ""),
+                            "package_digest": handoff.get("package_digest", ""),
+                            "admission_id": self.claim.admission.id,
+                        },
+                    )
+            except Exception:
+                pass
+            return {
+                "status": "interrupted",
+                "result": last.get("content", ""),
+                "handoff": handoff,
+            }
+        return {"status": "completed", "result": last["content"]}

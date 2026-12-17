@@ -152,35 +152,19 @@ export function CreateSession({ close }: { close: () => void }) {
     const raw = localStorage.getItem(storageKey('create'))
     return raw ? JSON.parse(raw) : null
   })
-  const [harness, setHarness] = useState(saved?.harness ?? (catalog ? 'general' : 'coding'))
+  // A single harness: all tools are granted; safety is enforced by approval policy.
+  const taskHarness = 'unified'
   const [model, setModel] = useState(saved?.model_id ?? catalog?.default_model ?? '')
   const [agent, setAgent] = useState(saved?.agent_id ?? '')
-  const selectedAgent = catalog?.agents.find(row => row.id === agent)
-  const taskHarness = selectedAgent?.harness ?? harness
-  const [useFiles, setUseFiles] = useState(saved?.tools?.includes('read') ?? false)
-  const [useShell, setUseShell] = useState(saved?.tools?.includes('bash') ?? false)
-  const [useWeb, setUseWeb] = useState(saved?.tools?.includes('web_search') ?? false)
   const [workspaceMode, setWorkspaceMode] = useState(saved?.workspace_mode ?? 'in_place')
   const [verification, setVerification] = useState(saved?.verification_command ?? '')
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(saved ? saved.permission_mode : 'ask')
-  const [extensions, setExtensions] = useState<string[]>(saved?.extensions ?? [])
-  const [showExtensions, setShowExtensions] = useState(Boolean(saved?.extensions?.length))
   const [manifest, setManifest] = useState<CapabilityManifest | null>(null)
   const busy = useStore($busy)
   const [requestId] = useState(() => saved?.request_id ?? newRequestId())
   useEffect(() => {
     void api<CapabilityManifest>('/capabilities').then(setManifest).catch(report)
   }, [])
-  const extensionOptions = [
-    ['save_memory', '保存记忆'],
-    ['apply_patch', '多文件补丁'],
-    ['delegate_task', 'Deep 子任务']
-  ] as const
-  const visibleExtensions = extensionOptions.filter(
-    ([tool]) =>
-      !(harness === 'coding' && (tool === 'apply_patch' || tool === 'delegate_task')) &&
-      !((harness === 'research' || harness === 'research_web') && (tool === 'save_memory' || tool === 'apply_patch'))
-  )
   return (
     <div className="modal-backdrop">
       <section className="modal" role="dialog" aria-modal="true" aria-label="新建会话">
@@ -204,28 +188,7 @@ export function CreateSession({ close }: { close: () => void }) {
             </select>
           </label>
         </>}
-        {!selectedAgent && <label className="field">
-          任务类型
-          <select
-            disabled={busy || Boolean(saved)}
-            value={harness}
-            onChange={e => setHarness(e.target.value)}
-          >
-            <option value="general">通用</option>
-            <option value="coding">编程</option>
-            <option value="research">研究（只读）</option>
-            <option value="research_web">联网深度研究</option>
-          </select>
-        </label>}
-        {catalog && !selectedAgent && !(sandbox && taskHarness === 'coding') && <>
-          <label><input type="checkbox" checked={useFiles} disabled={busy || Boolean(saved)}
-            onChange={e => setUseFiles(e.target.checked)} />读取工作区文件</label>
-          <label><input type="checkbox" checked={useWeb} disabled={busy || Boolean(saved)}
-            onChange={e => setUseWeb(e.target.checked)} />联网研究</label>
-          {sandbox && !taskHarness.startsWith('research') && <label><input type="checkbox" checked={useShell}
-            disabled={busy || Boolean(saved)} onChange={e => setUseShell(e.target.checked)} />沙箱命令</label>}
-        </>}
-        {taskHarness === 'coding' && (!catalog || sandbox) && (
+        {(!catalog || sandbox) && (
           <>
             {!catalog && <label className="field">任务工作区
               <select value={workspaceMode} onChange={event => setWorkspaceMode(event.target.value)}
@@ -246,34 +209,11 @@ export function CreateSession({ close }: { close: () => void }) {
         {!catalog && <>
         <p className="muted small">选择 Agent 如何申请批准，批准模式可在空闲时切换。</p>
         <PermissionPicker value={permissionMode} direction="down" disabled={busy || Boolean(saved)} onChange={setPermissionMode} />
-        <p className="muted small">内置能力默认授予，无需勾选；除完全访问外，文件操作、终端命令与访问互联网逐次确认。</p>
+        <p className="muted small">所有内置工具默认可用，无需选择任务类型或勾选能力；除完全访问外，文件写入、终端命令与联网访问逐次确认。</p>
         {manifest
           ? manifest.capabilities.map(cap => <CapabilityCard cap={cap} key={cap.key} />)
           : <p className="muted small">正在读取能力清单…</p>}
-        <button type="button" disabled={busy} onClick={() => setShowExtensions(!showExtensions)}>
-          扩展能力（按需开启）{showExtensions ? ' ▴' : ' ▾'}
-        </button>
-        {showExtensions && visibleExtensions.map(([tool, label]) => (
-          <label className="check" key={tool}>
-            <input
-              type="checkbox"
-              disabled={busy || Boolean(saved)}
-              checked={extensions.includes(tool)}
-              onChange={e =>
-                setExtensions(
-                  e.target.checked
-                    ? [...extensions, tool]
-                    : extensions.filter(item => item !== tool)
-                )
-              }
-            />
-            {label}
-          </label>
-        ))}
         </>}
-        {(harness === 'research' || harness === 'research_web') && (
-          <p className="muted small">研究模式仅授予只读核心工具（含联网检索），没有写入与命令执行能力。</p>
-        )}
         <div className="actions">
           <button onClick={close} disabled={busy}>
             取消
@@ -284,25 +224,16 @@ export function CreateSession({ close }: { close: () => void }) {
             onClick={() =>
               void perform(async () => {
                 const request: CreateRequest = saved ?? (catalog ? {
-                  request_id: requestId, harness, permission_mode: 'ask', model_id: model,
-                  ...(agent ? { agent_id: agent } : sandbox && taskHarness === 'coding' ? {} : {
-                    tools: [
-                      ...(useFiles ? ['read', 'list_files', 'search_files'] : []),
-                      ...(useWeb ? ['web_search', 'web_fetch', 'web_extract', 'web_research'] : []),
-                      ...(sandbox && useShell && !taskHarness.startsWith('research') ? ['bash'] : [])
-                    ].filter(name => name === 'bash' || catalog.tools.includes(name)),
-                  }),
-                  ...(sandbox && taskHarness === 'coding' && verification.trim()
+                  request_id: requestId, harness: taskHarness, permission_mode: 'ask', model_id: model,
+                  ...(agent ? { agent_id: agent } : {}),
+                  ...(sandbox && verification.trim()
                     ? { verification_command: verification.trim() } : {})
                 } : {
                   request_id: requestId,
-                  harness,
+                  harness: taskHarness,
                   permission_mode: permissionMode,
-                  ...(harness === 'coding' ? { workspace_mode: workspaceMode,
-                    ...(verification.trim() ? { verification_command: verification.trim() } : {}) } : {}),
-                  extensions: extensions.filter(tool =>
-                    visibleExtensions.some(([name]) => name === tool)
-                  )
+                  workspace_mode: workspaceMode,
+                  ...(verification.trim() ? { verification_command: verification.trim() } : {})
                 })
                 const payload = request.permission_mode === 'full'
                   ? { ...request, risk_acknowledged: true }
@@ -341,7 +272,7 @@ export function Capabilities() {
       <div className="eyebrow">DEEP-HARNESS CAPABILITIES</div>
       <h1>内置能力</h1>
       <p className="muted">
-        基本能力由 harness 默认提供，新建会话时无需逐项勾选；每次写入与命令仍按当前批准模式确认。
+        所有内置工具默认授予，新建会话时无需选择类型或逐项勾选；每次写入与命令仍按当前批准模式确认。
       </p>
       <button
         disabled={busy}
@@ -353,14 +284,12 @@ export function Capabilities() {
       {manifest && (
         <>
           <p className="muted small">
-            清单版本 v{manifest.capability_version} · 核心工具 {manifest.core_tools.length} 项 ·
-            只读集 {manifest.read_only_core.length} 项
+            清单版本 v{manifest.capability_version} · 全部内置工具 {manifest.all_builtin_tools?.length ?? manifest.core_tools.length} 项
           </p>
           {manifest.capabilities.map(cap => <CapabilityCard cap={cap} key={cap.key} />)}
-          <h2>扩展能力</h2>
+          <h2>MCP 工具</h2>
           <p className="muted small">
-            按需在新建会话的「扩展能力」区开启：{manifest.extensions.join(' · ')}；
-            MCP 工具由 Profile 的 mcp.toml 配置。
+            内置能力已全部默认授予，无单独扩展开关；MCP 工具由 Profile 的 mcp.toml 配置并显式授予。
           </p>
           <h2>安全访问权限</h2>
           <p className="muted small">

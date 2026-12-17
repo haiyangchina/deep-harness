@@ -23,7 +23,15 @@ from deep_harness.domain.models import DomainError, Harness, WorkspaceMode
 from deep_harness.runtime.inference import usage_totals
 from deep_harness.server_config import number
 from deep_harness.transports.events import stream_events
-from deep_harness.transports.http import JobCommand, RequestModel, create_http_app
+from deep_harness.transports.http import (
+    CompactBody,
+    ContinueBody,
+    JobCommand,
+    RequestModel,
+    ScheduleBody,
+    SchedulePatch,
+    create_http_app,
+)
 from deep_harness.transports.operations import (
     DevelopmentCommand,
     EffectDecision,
@@ -40,7 +48,7 @@ class WebSession(RequestModel):
     model_id: str | None = Field(default=None, max_length=48)
     agent_id: str | None = Field(default=None, max_length=48)
     prompt: str = Field(default="Help with the current task.", min_length=1, max_length=16000)
-    harness: Harness = "general"
+    harness: Harness = "unified"
     tools: tuple[str, ...] | None = Field(default=None, max_length=64)
     verification_command: str | None = Field(default=None, min_length=1, max_length=4096)
     permission_mode: Literal["ask", "auto", "full"] | None = None
@@ -702,7 +710,52 @@ def workspace_router(instance, *, dependencies=(), local=False):
     async def command_job(workspace_id: str, job_id: str, body: JobCommand):
         service = await instance.application(workspace_id)
         return await service.command_job(
-            job_id, body.action, position=body.position, evidence=body.evidence
+            job_id,
+            body.action,
+            position=body.position,
+            evidence=body.evidence,
+            force=body.force,
+            reason=body.reason,
         )
+
+    @router.get(WORKSPACE + "/sessions/{session_id}/context")
+    async def context(workspace_id: str, session_id: str):
+        service = await instance.application(workspace_id)
+        return await service.context_view(session_id)
+
+    @router.post(WORKSPACE + "/sessions/{session_id}/compact")
+    async def compact(workspace_id: str, session_id: str, body: CompactBody):
+        service = await instance.application(workspace_id)
+        return await service.compact_session(session_id, body.mode)
+
+    @router.post(WORKSPACE + "/sessions/{session_id}/continue", status_code=202)
+    async def continue_session(workspace_id: str, session_id: str, body: ContinueBody):
+        service = await instance.application(workspace_id)
+        return asdict(await service.continue_session(session_id, body.reason))
+
+    @router.get(WORKSPACE + "/sessions/{session_id}/task")
+    async def task(workspace_id: str, session_id: str):
+        service = await instance.application(workspace_id)
+        return await service.task_view(session_id)
+
+    @router.get(WORKSPACE + "/schedules")
+    async def list_schedules(workspace_id: str):
+        service = await instance.application(workspace_id)
+        return await service.list_schedules()
+
+    @router.post(WORKSPACE + "/schedules")
+    async def create_schedule(workspace_id: str, body: ScheduleBody):
+        service = await instance.application(workspace_id)
+        return await service.create_schedule(body.model_dump())
+
+    @router.patch(WORKSPACE + "/schedules/{schedule_id}")
+    async def update_schedule(workspace_id: str, schedule_id: str, body: SchedulePatch):
+        service = await instance.application(workspace_id)
+        return await service.update_schedule(schedule_id, body.model_dump(exclude_unset=True))
+
+    @router.delete(WORKSPACE + "/schedules/{schedule_id}")
+    async def delete_schedule(workspace_id: str, schedule_id: str):
+        service = await instance.application(workspace_id)
+        return await service.delete_schedule(schedule_id)
 
     return router

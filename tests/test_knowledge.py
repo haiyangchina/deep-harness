@@ -3,8 +3,8 @@
 from deep_harness.bootstrap import ProjectHost
 
 
-def skill(body):
-    return f"---\nname: concise\ndescription: Answer briefly\n---\n{body}\n"
+def skill(body, description="Answer briefly"):
+    return f"---\nname: concise\ndescription: {description}\n---\n{body}\n"
 
 
 async def test_skill_and_memory_changes_only_affect_new_sessions(tmp_path):
@@ -14,13 +14,16 @@ async def test_skill_and_memory_changes_only_affect_new_sessions(tmp_path):
         await app.knowledge.add_skill(skill("Use one sentence."))
         memory = await app.knowledge.remember("喜欢中文回答", "operator")
         first = await app.create_session("first", "Base prompt")
-        assert "Use one sentence." in first.prompt
+        # Tier-1 metadata is frozen into the static prefix; bodies stay deferred.
+        assert "concise: Answer briefly" in first.prompt
+        assert "Use one sentence." not in first.prompt
         assert "喜欢中文回答" in first.prompt
-        await app.knowledge.add_skill(skill("Use three sentences."))
+        await app.knowledge.add_skill(skill("Use three sentences.", "Answer in three sentences"))
         await app.knowledge.forget(memory["id"])
         await app.sessions.validate(first)
         second = await app.create_session("second", "Base prompt")
-        assert "Use three sentences." in second.prompt
+        assert "concise: Answer in three sentences" in second.prompt
+        assert "Use three sentences." not in second.prompt
         assert "喜欢中文回答" not in second.prompt
         assert len(await app.knowledge.search("中文")) == 0
         other = await host.application("two")

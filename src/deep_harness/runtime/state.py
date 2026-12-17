@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from deep_harness.domain.cache_metrics import CacheMeter
 from deep_harness.domain.identity import fingerprint
 
 
@@ -27,12 +28,31 @@ class RuntimeState:
     pending_tool_summary: str = ""
     cache_prefix: str = ""
     pending_interrupt: dict | None = None
+    context_revision: int = 0
+    compaction_level: str = "L0"
+    context_tokens: int = 0
+    context_estimated: bool = False
+    summary_calls: int = 0
+    prefix_observations: list[dict] = field(default_factory=list)
+    stop_gate_rejections: int = 0
+    handoff_requested: bool = False
+    cache_meter: CacheMeter = field(default_factory=CacheMeter)
 
-    def observe_prefix(self, prefix: str) -> bool:
+    def observe_prefix(self, prefix: str, *, caused_by: str = "unknown") -> bool:
         """Record the prompt prefix; return True when it changed."""
         changed = prefix != self.cache_prefix
         if changed:
+            observation = self.cache_meter.observe(prefix, caused_by=caused_by)
             self.cache_prefix = prefix
+            record = {
+                "fingerprint": prefix,
+                "previous_fingerprint": observation.previous_prefix,
+                "hit": observation.hit,
+                "invalidation": observation.invalidation,
+            }
+            self.prefix_observations.append(record)
+            if len(self.prefix_observations) > 64:
+                self.prefix_observations = self.prefix_observations[-64:]
         return changed
 
     def mark_finalizing(self, reason: str) -> None:
@@ -47,6 +67,15 @@ class RuntimeState:
             "finalization_attempted": self.finalization_attempted,
             "finalization_reason": self.finalization_reason,
             "cache_prefix_fingerprint": fingerprint(self.cache_prefix) if self.cache_prefix else "",
+            "context_revision": self.context_revision,
+            "compaction_level": self.compaction_level,
+            "context_tokens": self.context_tokens,
+            "context_estimated": self.context_estimated,
+            "summary_calls": self.summary_calls,
+            "prefix_observations": list(self.prefix_observations),
+            "cache": self.cache_meter.summary(),
+            "stop_gate_rejections": self.stop_gate_rejections,
+            "handoff_requested": self.handoff_requested,
         }
 
     @classmethod

@@ -15,9 +15,35 @@ class RequestModel(BaseModel):
 
 
 class JobCommand(RequestModel):
-    action: Literal["pause", "resume", "cancel", "accept"]
+    action: Literal["pause", "resume", "cancel", "accept", "retry_stage"]
     position: int | None = Field(default=None, ge=0)
     evidence: str | None = Field(default=None, max_length=number("api.evidence_max_length"))
+    force: bool = False
+    reason: str | None = Field(default=None, max_length=number("api.text_max_length"))
+
+
+class CompactBody(RequestModel):
+    mode: Literal["soft", "reset"] = "soft"
+
+
+class ContinueBody(RequestModel):
+    reason: str | None = Field(default=None, max_length=number("api.text_max_length"))
+
+
+class ScheduleBody(RequestModel):
+    target_type: Literal["session", "job"] = "session"
+    target_id: str = Field(min_length=1, max_length=128)
+    text: str = Field(min_length=1, max_length=number("api.text_max_length"))
+    spec: dict = Field(default_factory=dict)
+    enabled: bool = True
+
+
+class SchedulePatch(RequestModel):
+    target_type: Literal["session", "job"] | None = None
+    target_id: str | None = Field(default=None, min_length=1, max_length=128)
+    text: str | None = Field(default=None, min_length=1, max_length=number("api.text_max_length"))
+    spec: dict | None = None
+    enabled: bool | None = None
 
 
 def workspace_error_status(exc):

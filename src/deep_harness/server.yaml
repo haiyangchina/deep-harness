@@ -104,12 +104,6 @@ execution:
   max_run_tokens: 100000
   max_run_tokens_min: 100
   max_run_tokens_max: 10000000
-  max_context_characters: 96000
-  max_context_characters_min: 2000
-  max_context_characters_max: 1000000
-  summary_characters: 2000
-  summary_characters_min: 256
-  summary_characters_max: 4000
   wall_seconds: 600
   wall_seconds_max: 3600
   # Per-tool await ceiling. A single tool call that hangs must fail within this
@@ -121,16 +115,8 @@ execution:
   tool_execution_timeout_seconds: 150
   tool_execution_timeout_seconds_min: 1
   tool_execution_timeout_seconds_max: 600
-  min_context_reserve_chars: 1024
   delta_batch_chars: 128
   approval_replay_limit: 16
-  summary_per_message_chars: 512
-  min_clipped_tool_chars: 512
-  max_clip_passes: 64
-  prompt_overhead_chars: 256
-  min_projected_input_chars: 256
-  clip_tool_keep_ratio: 0.6
-  clip_tool_head_ratio: 0.7
 stage:
   title_max_length: 120
   goal_max_length: 1600
@@ -151,15 +137,13 @@ jobs:
   stages_max_length: 12
   parallelism: 1
   parallelism_max: 2
+  explicit_dag_enabled: true
   deadline_seconds_max: 604800
 stage_report:
   summary_max_length: 1200
   artifacts_max_length: 16
   next_step_max_length: 800
   max_chars: 16000
-  handoff_summary_chars: 250
-  handoff_artifact_chars: 100
-  handoff_artifacts: 2
 files:
   offset: 1
   limit: 200
@@ -171,6 +155,7 @@ files:
 patch:
   max_files: 8
   max_file_diff_chars: 16000
+  context_lines: 12
 memory:
   content_max_length: 1000
   max_source_chars: 128
@@ -317,6 +302,10 @@ repo_map:
   symbols_per_file: 12
   max_file_bytes: 200000
   max_files: 2000
+  max_total_bytes: 8388608
+  focus_paths_max: 8
+  cache_ttl_seconds: 300
+  max_cached_maps: 20
   refresh: auto
   pagerank_damping: 0.85
 tokenizer:
@@ -325,13 +314,16 @@ tokenizer:
 loops:
   enabled: true
   repeated_batch_threshold: 2
+  repeated_read_threshold: 5
   read_saturation_files: 12
   path_oscillation_threshold: 3
+  repeated_search_threshold: 3
+  no_new_info_threshold: 2
+  no_progress_threshold: 6
 finalization:
   enabled: true
   budget_ratio: 0.85
 context_governance:
-  evidence_ledger_chars: 4000
   cache_metrics_enabled: true
 skills_runtime:
   dynamic_layers: true
@@ -346,3 +338,111 @@ plan_mode:
 rewind:
   enabled: true
   max_snapshots: 20
+context:
+  token_budget_ratio: 0.90
+  token_budget_ratio_min: 0.50
+  token_budget_ratio_max: 1.0
+  soft_ratio: 0.65
+  soft_ratio_min: 0.30
+  soft_ratio_max: 0.90
+  compact_ratio: 0.80
+  compact_ratio_min: 0.50
+  compact_ratio_max: 0.98
+  keep_recent_turns: 2
+  keep_recent_turns_min: 0
+  keep_recent_turns_max: 8
+  keep_recent_tool_outputs: 3
+  keep_recent_tool_outputs_min: 0
+  keep_recent_tool_outputs_max: 16
+  skeleton_head_chars: 400
+  skeleton_head_chars_min: 64
+  skeleton_head_chars_max: 4000
+  skeleton_tail_chars: 200
+  skeleton_tail_chars_min: 32
+  skeleton_tail_chars_max: 2000
+  summary_max_tokens: 1200
+  summary_max_tokens_min: 256
+  summary_max_tokens_max: 4000
+  summary_mode: extractive
+  summary_model_calls_per_compaction: 1
+  summary_model_calls_per_compaction_max: 2
+  summary_max_tokens_per_run: 4
+  summary_max_tokens_per_run_max: 16
+  pinned_facts_max_tokens: 800
+  pinned_facts_max_tokens_min: 128
+  pinned_facts_max_tokens_max: 2000
+  estimated_safety_margin: 1.10
+  estimated_safety_margin_min: 1.0
+  estimated_safety_margin_max: 1.5
+  max_context_characters: 0
+  max_context_characters_min: 0
+  max_context_characters_max: 1000000
+  max_snippet_lines: 60
+  max_snippet_lines_min: 5
+  max_snippet_lines_max: 400
+continuation:
+  enabled: true
+  handoff_ratio: 0.85
+  handoff_ratio_min: 0.30
+  handoff_ratio_max: 0.95
+  max_attempts_per_stage: 3
+  max_attempts_per_stage_min: 1
+  max_attempts_per_stage_max: 8
+  max_same_failure: 1
+  max_same_failure_min: 0
+  max_same_failure_max: 5
+  min_attempt_model_calls: 2
+  min_attempt_tool_calls: 4
+  min_attempt_run_tokens: 1000
+  package_max_tokens: 1800
+  package_max_tokens_min: 400
+  package_max_tokens_max: 4000
+  package_max_chars: 12000
+  interactive_auto_continue: false
+stop_gate:
+  enabled: true
+  max_rejections: 2
+  max_rejections_min: 1
+  max_rejections_max: 5
+  require_open_steps_closed: true
+  require_verification: true
+  feedback_max_chars: 1200
+  feedback_max_chars_min: 200
+  feedback_max_chars_max: 8000
+workspace_index:
+  enabled: true
+  max_files: 20000
+  max_files_min: 100
+  max_files_max: 200000
+  max_file_bytes: 524288
+  max_file_bytes_min: 1024
+  max_file_bytes_max: 4194304
+  max_total_bytes: 268435456
+  max_total_bytes_min: 1048576
+  max_total_bytes_max: 4294967296
+  batch_files: 2000
+  batch_files_min: 1
+  batch_files_max: 20000
+  refresh_debounce_seconds: 2
+  manifest_ttl_seconds: 5
+  max_refs_per_file: 400
+  max_refs_per_file_min: 10
+  max_refs_per_file_max: 5000
+  context_pack_default_tokens: 2500
+  context_pack_max_tokens: 8000
+  context_pack_context_lines: 12
+  context_pack_context_lines_min: 0
+  context_pack_context_lines_max: 60
+lsp_pool:
+  enabled: true
+  max_servers: 4
+  idle_seconds: 300
+  max_restarts: 3
+  request_timeout_seconds: 12
+schedules:
+  poll_seconds: 15
+  poll_seconds_min: 1
+  poll_seconds_max: 300
+  max_schedules: 1000
+  max_schedules_min: 1
+  max_schedules_max: 100000

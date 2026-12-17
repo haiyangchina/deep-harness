@@ -42,6 +42,7 @@ class ReceiptLedger:
         response: dict,
         *,
         append_to_history: bool = True,
+        kind: str = "main",
     ):
         async with self.store.transaction() as conn:
             await self.executions.assert_claim(conn, claim)
@@ -51,6 +52,7 @@ class ReceiptLedger:
                     admission_id=claim.admission.id,
                     request_hash=request_hash,
                     response=response,
+                    kind=kind,
                 )
             )
             if append_to_history:

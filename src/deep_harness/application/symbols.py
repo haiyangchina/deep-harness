@@ -1,4 +1,4 @@
-"""Bounded, content-versioned Python symbol lookup."""
+"""Bounded, content-versioned symbol lookup backed by the workspace index."""
 
 import ast
 import base64
@@ -46,48 +46,129 @@ def python_symbols(source):
     return tuple(result)
 
 
-def symbols(arguments, workspace_path, candidate_path):
+def _decode_cursor(token, identity):
+    try:
+        if len(token) > 32768:
+            raise ValueError
+        data = json.loads(base64.urlsafe_b64decode(token))
+        if (
+            not isinstance(data, dict)
+            or data.get("v") != 2
+            or data.get("identity") != identity
+            or data.get("backend") not in {"index", "python"}
+            or type(data.get("offset")) is not int
+            or data["offset"] < 0
+            or not isinstance(data.get("after", {}), dict)
+        ):
+            raise ValueError
+        return data
+    except (ValueError, TypeError, binascii.Error, json.JSONDecodeError) as exc:
+        raise DomainError(
+            "search_cursor_invalid", "Cursor does not match this symbol lookup"
+        ) from exc
+
+
+def _encode_cursor(identity, backend, offset, after=None):
+    payload = {"v": 2, "identity": identity, "backend": backend, "offset": offset}
+    if after is not None:
+        payload["after"] = after
+    return base64.urlsafe_b64encode(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    ).decode()
+
+
+def symbols(arguments, workspace_path, candidate_path, index=None):
     root = workspace_path(arguments.path)
     workspace = workspace_path(".")
     if not root.is_dir():
         raise DomainError("not_directory", "Choose a workspace directory")
-    identity = fingerprint(["symbols", str(root), arguments.pattern, arguments.query])
-    position, offset = (), 0
+    identity = fingerprint(
+        {
+            "kind": "symbols",
+            "root": str(root),
+            "pattern": arguments.pattern,
+            "query": arguments.query,
+            "max_results": arguments.max_results,
+        }
+    )
+    cursor = None
     if arguments.cursor:
+        cursor = _decode_cursor(arguments.cursor, identity)
+    offset = int(cursor["offset"]) if cursor else 0
+    index_state = "unavailable"
+    if index is not None and hasattr(index, "status"):
         try:
-            token, parts, offset = json.loads(base64.urlsafe_b64decode(arguments.cursor))
-            if (
-                token != identity or not isinstance(parts, list)
-                or not all(isinstance(part, str) and part for part in parts)
-                or type(offset) is not int or offset < 0
-            ):
-                raise ValueError
-            position = tuple(parts)
-        except (ValueError, TypeError, binascii.Error) as exc:
-            raise DomainError("search_cursor", "Cursor does not match this symbol lookup") from exc
-    matches = []
-    scanned = visited = 0
-
-    def page(cursor=None, index=0):
-        data = json.dumps([identity, cursor, index]).encode()
+            index_state = index.status().get("state", "unavailable")
+        except Exception:
+            index_state = "unavailable"
+    use_index = index is not None and (
+        (index_state in {"fresh", "refreshing"} and cursor is None)
+        or (cursor is not None and cursor.get("backend") == "index")
+    )
+    if use_index:
+        page, more = index.search_symbols_page(
+            arguments.query,
+            path_glob=arguments.pattern,
+            limit=arguments.max_results,
+            offset=offset,
+            include_refs=True,
+        )
+        matches = [
+            {
+                "path": row["path"],
+                "line": row["line"],
+                "kind": row["kind"],
+                **({"symbol_kind": row["symbol_kind"]} if row.get("symbol_kind") else {}),
+            }
+            for row in page
+        ]
+        next_cursor = (
+            _encode_cursor(identity, "index", offset + len(matches)) if more and matches else None
+        )
         return {
-            "matches": matches, "truncated": cursor is not None,
-            "next_cursor": base64.urlsafe_b64encode(data).decode() if cursor else None,
+            "matches": matches,
+            "truncated": next_cursor is not None,
+            "next_cursor": next_cursor,
+            "backend": "index",
+            "index_state": index_state,
         }
 
+    position = ()
+    file_offset = 0
+    if cursor is not None and cursor.get("backend") == "python":
+        position = tuple((cursor.get("after") or {}).get("position") or ())
+        file_offset = int(cursor["offset"])
+    matches = []
+
+    def result(next_cursor):
+        return {
+            "matches": matches,
+            "truncated": next_cursor is not None,
+            "next_cursor": next_cursor,
+            "backend": "python",
+            "index_state": index_state,
+        }
+
+    scanned = visited = 0
     entries = search_entries(
         root, (), position, candidate_path, workspace, git_visibility(root, workspace)
     )
     for current, name, is_directory in entries:
-        if current < position:
+        if position and current < position:
             continue
         if visited >= 2000:
-            return page(current)
+            cursor = _encode_cursor(
+                identity, "python", 0, {"position": list(current)}
+            )
+            return result(cursor)
         visited += 1
         if is_directory or not fnmatch.fnmatch("/".join(current), arguments.pattern):
             continue
         if scanned >= 200:
-            return page(current)
+            cursor = _encode_cursor(
+                identity, "python", 0, {"position": list(current)}
+            )
+            return result(cursor)
         scanned += 1
         try:
             with candidate_path(name).open("rb") as stream:
@@ -96,11 +177,14 @@ def symbols(arguments, workspace_path, candidate_path):
             continue
         if len(data) > 65536 or b"\0" in data:
             continue
-        first = offset if current == position else 0
+        first = file_offset if current == position else 0
         for index, (symbol, line, kind) in enumerate(python_symbols(data)[first:], first):
             if arguments.query != symbol:
                 continue
             if len(matches) == arguments.max_results:
-                return page(current, index)
+                cursor = _encode_cursor(
+                    identity, "python", index, {"position": list(current)}
+                )
+                return result(cursor)
             matches.append({"path": name, "line": line, "kind": kind})
-    return page()
+    return result(None)

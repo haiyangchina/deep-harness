@@ -2,7 +2,7 @@
 
 import pytest
 
-from deep_harness.application.config import ExecutionSettings
+from deep_harness.application.config import ContextSettings
 from deep_harness.domain.context_workbench import (
     AUTHORITATIVE_FACTS,
     COMPACTION_THRESHOLD,
@@ -38,15 +38,16 @@ def test_budget_below_threshold_is_stable():
 
 
 def test_budget_from_limits_reuses_fixed_cost_accounting():
-    from deep_harness.server_config import number
-
-    limits = ExecutionSettings(max_context_characters=2000, summary_characters=256)
-    overhead = number("execution.prompt_overhead_chars")
+    limits = ContextSettings(max_context_characters=2000)
     budget = budget_from_limits(limits, prompt_chars=100, tools_chars=50, summary_chars=0)
     fixed = next(block for block in budget.blocks if block.name == "fixed")
-    assert fixed.current_chars == 100 + 50 + overhead
+    assert fixed.current_chars == 100 + 50
     session = next(block for block in budget.blocks if block.name == "session")
-    assert session.limit_chars == 2000 - (100 + 50 + overhead) - 0
+    assert session.limit_chars == 2000 - (100 + 50) - 0
+    unlimited = budget_from_limits(
+        ContextSettings(), prompt_chars=10, tools_chars=5, summary_chars=2
+    )
+    assert unlimited.total_limit() == 3
 
 
 def test_continuation_package_render_contains_all_sections():

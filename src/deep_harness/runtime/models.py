@@ -72,6 +72,36 @@ def to_langchain(message: dict):
     return factories[role]()
 
 
+def from_langchain(message) -> dict:
+    """Inverse of ``to_langchain`` for projection over wire dicts."""
+    if isinstance(message, HumanMessage):
+        row = {"id": message.id, "role": "user", "content": message.content}
+        if message.additional_kwargs.get("image_ids"):
+            row["image_ids"] = message.additional_kwargs["image_ids"]
+        return row
+    if isinstance(message, SystemMessage):
+        return {"id": message.id, "role": "system", "content": message.content}
+    if isinstance(message, AIMessage):
+        row = {
+            "id": message.id,
+            "role": "assistant",
+            "content": message.content,
+            "tool_calls": message.tool_calls,
+        }
+        if message.additional_kwargs:
+            row["provider_extensions"] = message.additional_kwargs
+        return row
+    if isinstance(message, ToolMessage):
+        return {
+            "id": message.id,
+            "role": "tool",
+            "tool_call_id": message.tool_call_id,
+            "name": getattr(message, "name", None),
+            "content": message.content,
+        }
+    raise TypeError(f"Unsupported message type: {type(message).__name__}")
+
+
 def checked_response(response: dict) -> dict:
     """Refuse a silent empty answer from a model that actually generated tokens.
 

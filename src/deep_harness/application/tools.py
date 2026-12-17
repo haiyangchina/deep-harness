@@ -28,6 +28,7 @@ from deep_harness.application.atomic_files import (
     mutation_data,
 )
 from deep_harness.application.capabilities import READ_ONLY_SCOPES
+from deep_harness.application.context_pack import ContextPackArgs, context_pack
 from deep_harness.application.patches import PatchArgs, prepare_file
 from deep_harness.application.permissions import approval_reason, approval_scope, sensitive_path
 from deep_harness.application.repo_map import RepoMapService
@@ -51,21 +52,35 @@ from deep_harness.application.workspace import (
 )
 from deep_harness.domain.identity import fingerprint
 from deep_harness.domain.models import DomainError, ExecutionClaim, ProfileScope, Session, ToolCall
-from deep_harness.infrastructure.knowledge import KnowledgeStore
-from deep_harness.infrastructure.lsp import navigate
+from deep_harness.infrastructure.knowledge import (
+    KnowledgeStore,
+    parse_standard_skill,
+    render_skill_tier2,
+)
 from deep_harness.infrastructure.task_workspaces import (
     finish_io,
     run_workspace_process,
     workspace_lease,
 )
+from deep_harness.infrastructure.workspace_index import shared_index
 from deep_harness.server_config import number, setting
 
 logger = logging.getLogger(__name__)
 PROJECT_WRITERS = frozenset({"write", "edit", "apply_patch", "bash"})
-LOCAL_READS = frozenset({
-    "read", "list_files", "read_files", "search_files", "symbols", "project_instructions",
-    "code_navigation", "repo_map",
-})
+LOCAL_READS = frozenset(
+    {
+        "read",
+        "list_files",
+        "read_files",
+        "search_files",
+        "symbols",
+        "project_instructions",
+        "code_navigation",
+        "repo_map",
+        "context_pack",
+        "load_skill",
+    }
+)
 _READ_SLOTS = WeakKeyDictionary()
 _DIRECTORY_SLOTS = WeakKeyDictionary()
 _SECRET_ASSIGNMENT = re.compile(
@@ -121,6 +136,39 @@ class RepoMapArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     path: str = Field(default=".", min_length=1)
     refresh: bool = False
+    focus_paths: list[str] = Field(default_factory=list, max_length=8)
+    max_tokens: int | None = Field(default=None, ge=128, le=8192)
+
+
+class TaskPlanStep(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str | None = Field(default=None, max_length=64)
+    title: str | None = Field(default=None, max_length=200)
+    status: Literal["pending", "in_progress", "blocked", "done", "failed", "skipped"] | None = None
+    depends_on: list[str] = Field(default_factory=list, max_length=20)
+    evidence_refs: list[str] = Field(default_factory=list, max_length=20)
+    requires_evidence: bool = True
+
+
+class TaskPlanArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["get", "set_plan", "add_step", "update_step", "block", "unblock"]
+    steps: list[TaskPlanStep] | None = Field(default=None, max_length=20)
+    step_id: str | None = Field(default=None, max_length=64)
+    status: Literal["pending", "in_progress", "blocked", "done", "failed", "skipped"] | None = None
+    title: str | None = Field(default=None, max_length=200)
+    blocker: str | None = Field(default=None, max_length=500)
+    expected_revision: int | None = Field(default=None, ge=0)
+    evidence_refs: list[str] = Field(default_factory=list, max_length=20)
+    depends_on: list[str] = Field(default_factory=list, max_length=20)
+    requires_evidence: bool = True
+    goal: str | None = Field(default=None, max_length=4000)
+    acceptance: list[str] = Field(default_factory=list, max_length=20)
+
+
+class LoadSkillArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=64)
 
 
 class SaveMemoryArgs(BaseModel):
@@ -179,6 +227,9 @@ TOOL_ARGUMENTS = {
     "delegate_task": DelegateTaskArgs,
     "check_delegation": CheckDelegationArgs,
     "merge_delegations": MergeDelegationArgs,
+    "context_pack": ContextPackArgs,
+    "task_plan": TaskPlanArgs,
+    "load_skill": LoadSkillArgs,
 }
 TOOL_ARGUMENTS.update(WEB_TOOL_ARGUMENTS)
 TOOL_DESCRIPTIONS = {
@@ -261,6 +312,21 @@ TOOL_DESCRIPTIONS = {
         "Merge exact registered patches from completed isolated implementation tasks. "
         "Pass their IDs in merge order. Conflicting paths are rejected before mutation."
     ),
+    "context_pack": (
+        "Read-only bounded evidence pack for a question or terms: ranks symbol, doc and "
+        "literal hits, then returns file snippets with line ranges and sha256. Use on large "
+        "or unfamiliar repositories before reading specific files; set focus_paths to "
+        "prioritize known files and max_tokens to bound output."
+    ),
+    "task_plan": (
+        "Host-maintained task plan for multi-step work. Actions: get, set_plan, add_step, "
+        "update_step, block, unblock. Mark a step done only with host-verifiable evidence; "
+        "mark blocked with a reason when unable to proceed. Does not modify workspace files."
+    ),
+    "load_skill": (
+        "Load the full instructions of one available skill by name from the session's "
+        "frozen knowledge snapshot. Only load a skill when the task needs it."
+    ),
 }
 TOOL_DESCRIPTIONS.update(WEB_TOOL_DESCRIPTIONS)
 
@@ -290,6 +356,38 @@ def tool_definitions(names: tuple[str, ...], mcp_catalog=None) -> list[dict]:
         else:
             raise DomainError("unknown_tool", "Requested tool is not supported")
     return definitions
+
+
+def assert_tool_schemas_supported(frozen_tools):
+    """Validate frozen tool schemas still map to current executors and models."""
+    for tool in frozen_tools or ():
+        name = tool.get("name")
+        if not isinstance(name, str):
+            raise DomainError("runtime_mismatch", "Frozen tool schema is malformed")
+        if name not in TOOL_ARGUMENTS:
+            if name.startswith("mcp__"):
+                continue
+            raise DomainError(
+                "runtime_mismatch",
+                f"Frozen tool {name} has no current executor; create a new session",
+            )
+        current = TOOL_ARGUMENTS[name].model_json_schema()
+        frozen_params = tool.get("parameters") or {}
+        frozen_props = set((frozen_params.get("properties") or {}).keys())
+        current_props = set((current.get("properties") or {}).keys())
+        if not frozen_props <= current_props:
+            raise DomainError(
+                "runtime_mismatch",
+                f"Frozen schema for {name} has parameters no longer supported; "
+                "create a new session",
+            )
+        frozen_required = set(frozen_params.get("required") or [])
+        current_required = set(current.get("required") or [])
+        if not current_required <= frozen_required:
+            raise DomainError(
+                "runtime_mismatch",
+                f"Tool {name} now requires additional parameters; create a new session",
+            )
 
 
 class ToolGateway:
@@ -385,8 +483,7 @@ class ToolGateway:
                 "path_denied", "Runtime state and credentials are not model-accessible"
             )
         if (self.scope.server_mode or self.scope.task_workspace) and (
-            not inside
-            or any(target.is_relative_to(root) for root in self.scope.protected_paths)
+            not inside or any(target.is_relative_to(root) for root in self.scope.protected_paths)
         ):
             raise DomainError("path_denied", "Path is outside the available server workspace")
         return target
@@ -442,9 +539,25 @@ class ToolGateway:
                 arguments=call.arguments,
             )
             self._hook_bus.enforce(decision)
+        key = f"{self.claim.admission.id}:{call.id}"
+        if call.name == "task_plan":
+            from deep_harness.application.tasks import TaskService
+
+            service = TaskService(self.receipts.store, self.receipts.executions)
+            result = json.dumps(
+                await service.handle_tool(self.claim, self.session, arguments),
+                ensure_ascii=False,
+            )
+            await self._progress(
+                "tool.completed", key, call.name, phase="completed", local_control=True
+            )
+            if self._hook_bus is not None:
+                self._hook_bus.post_tool(
+                    tool_name=call.name, result=result, session_id=self.session.id
+                )
+            return result
         if call.name not in LOCAL_READS:
             await self._preflight(call, arguments)
-        key = f"{self.claim.admission.id}:{call.id}"
         project_write = call.name in PROJECT_WRITERS
         if project_write:
             self.capture_rewind(call, arguments, self.claim.admission.id)
@@ -513,7 +626,7 @@ class ToolGateway:
             # semantics: mutating/MCP effects become unknown_effect, read-only
             # tools return a normal tool error (no side effects to reconcile).
             timeout = self.tool_timeout_seconds
-            if call.name in LOCAL_READS:
+            if call.name in LOCAL_READS and call.name != "context_pack":
                 quick = call.name in {"read", "read_files", "project_instructions"} or (
                     call.name == "list_files" and not arguments.recursive
                 )
@@ -531,6 +644,8 @@ class ToolGateway:
                     )
                 else:
                     result = await self._invoke(call.name, arguments, key)
+                    if call.name in {"read", "read_files"}:
+                        result = await self._annotate_read(call, arguments, result)
         except (OSError, UnicodeError, DomainError, TimeoutError) as exc:
             if not dispatched:
                 if isinstance(exc, DomainError):
@@ -608,9 +723,7 @@ class ToolGateway:
             **phase,
             **({"error_code": failure} if failure else {}),
             **({"fallback": "shallow"} if shallow_fallback else {}),
-            elapsed_ms=round(
-                (asyncio.get_running_loop().time() - execution_started) * 1000
-            ),
+            elapsed_ms=round((asyncio.get_running_loop().time() - execution_started) * 1000),
         )
         return result
 
@@ -625,7 +738,10 @@ class ToolGateway:
                     kind,
                     {
                         "admission_id": self.claim.admission.id,
-                        "effect_id": effect_id, "tool": tool, "at": time(), **payload,
+                        "effect_id": effect_id,
+                        "tool": tool,
+                        "at": time(),
+                        **payload,
                     },
                 )
         except Exception:
@@ -646,7 +762,8 @@ class ToolGateway:
                 if not self.scope.task_workspace:
                     run_id = self.claim.admission.id
                     await self.executor.prepare(
-                        run_id, self.scope.workspace,
+                        run_id,
+                        self.scope.workspace,
                         previously_used=await self.receipts.used_sandbox(run_id),
                     )
             else:
@@ -663,6 +780,20 @@ class ToolGateway:
     async def _invoke(self, name, arguments, key):
         if name in WEB_TOOL_NAMES:
             return await execute_web_tool(name, arguments, self.web_client)
+        if name == "load_skill":
+            return await self._load_skill(arguments)
+        if name == "context_pack":
+            index = shared_index(self.scope)
+
+            def pack_worker():
+                try:
+                    if index.settings.enabled:
+                        index.refresh()
+                except Exception:
+                    pass
+                return context_pack(arguments, self.path, self._workspace_candidate, index=index)
+
+            return json.dumps(await local_io(pack_worker), ensure_ascii=False)
         if name == "bash":
             if self.executor is not None and self.scope.task_workspace:
                 result = await self.executor.run_managed(arguments, self.path, self.scope.workspace)
@@ -681,7 +812,9 @@ class ToolGateway:
                         async with self.receipts.store.transaction() as conn:
                             await self.receipts.executions.assert_claim(conn, self.claim)
                             await self.receipts.store.append_event(
-                                conn, self.session.id, "coding.command_output",
+                                conn,
+                                self.session.id,
+                                "coding.command_output",
                                 {"id": key, "channel": channel, "content": result[channel]},
                             )
             return json.dumps(result, ensure_ascii=False)
@@ -691,13 +824,12 @@ class ToolGateway:
             )
             return json.dumps({"memory_id": memory["id"]})
         if name == "project_instructions":
-            value = await local_io(
-                project_instructions, arguments, self.scope.workspace, self.path
-            )
+            value = await local_io(project_instructions, arguments, self.scope.workspace, self.path)
             return json.dumps(value, ensure_ascii=False)
         if name == "code_navigation":
             return json.dumps(await self.navigation(arguments), ensure_ascii=False)
         if name == "read_files":
+
             async def one(item):
                 try:
                     async with asyncio.timeout(min(self.tool_timeout_seconds * 0.85, 2.5)):
@@ -719,14 +851,20 @@ class ToolGateway:
             queued = loop.time()
             async with slots:
                 started = loop.time()
-                payload = json.dumps({
-                    "name": name, "arguments": arguments.model_dump(),
-                    "scope": asdict(self.scope), "permission_mode": self.session.permission_mode,
-                    "include_context": name == "search_files" and bool(
-                        setting("workspace.search_context_enabled")
-                        or (self.coding_workspace is not None)
-                    ),
-                }, default=str).encode("utf-8")
+                payload = json.dumps(
+                    {
+                        "name": name,
+                        "arguments": arguments.model_dump(),
+                        "scope": asdict(self.scope),
+                        "permission_mode": self.session.permission_mode,
+                        "include_context": name == "search_files"
+                        and bool(
+                            setting("workspace.search_context_enabled")
+                            or (self.coding_workspace is not None)
+                        ),
+                    },
+                    default=str,
+                ).encode("utf-8")
                 output = await run_workspace_process("workspace_reader", payload)
             if "error" in output:
                 raise DomainError(output["error"], output["message"])
@@ -740,24 +878,70 @@ class ToolGateway:
             root = self.path(arguments.path)
             if not root.is_dir():
                 raise DomainError("not_directory", "Choose a workspace directory")
-            service = RepoMapService(root)
-            result = service.refresh(force=bool(arguments.refresh))
-            return json.dumps({
-                "map": result.text,
-                "files_indexed": result.files_indexed,
-                "symbols_indexed": result.symbols_indexed,
-                "token_budget": int(number("repo_map.token_budget")),
-                "digest": result.digest,
-            }, ensure_ascii=False)
+            focus = []
+            for item in arguments.focus_paths:
+                target = self._workspace_candidate(item)
+                if not target.is_relative_to(self.scope.workspace):
+                    raise DomainError("path_denied", "Focus path is outside the workspace")
+                focus.append(target.relative_to(self.scope.workspace).as_posix())
+            index = shared_index(self.scope)
+
+            def map_worker():
+                try:
+                    if index.settings.enabled:
+                        index.refresh()
+                except Exception:
+                    pass
+                service = RepoMapService(
+                    root,
+                    focus_paths=frozenset(focus),
+                    index=index,
+                    max_tokens=arguments.max_tokens,
+                )
+                result = service.refresh(force=bool(arguments.refresh))
+                return {
+                    "map": result.text,
+                    "files_indexed": result.files_indexed,
+                    "symbols_indexed": result.symbols_indexed,
+                    "token_budget": arguments.max_tokens
+                    if arguments.max_tokens is not None
+                    else int(number("repo_map.token_budget")),
+                    "digest": result.digest,
+                    "scope": getattr(result, "scope", "full"),
+                    "focus_paths": focus,
+                    "index_state": index.status().get("state", "unavailable"),
+                }
+
+            return json.dumps(await local_io(map_worker), ensure_ascii=False)
         if name in {"read", "list_files", "symbols"}:
             handler = {
-                "read": read_file_evidence, "list_files": list_files,
+                "read": read_file_evidence,
+                "list_files": list_files,
                 "symbols": symbols,
             }[name]
-            value = (
-                await local_io(self._read_cached, arguments)
-                if name == "read" else await local_io(self._read_local, handler, arguments)
-            )
+            if name == "symbols":
+                index = shared_index(self.scope)
+
+                def symbols_worker():
+                    try:
+                        if index.settings.enabled:
+                            index.refresh()
+                    except Exception:
+                        pass
+                    return symbols(
+                        arguments,
+                        self.path,
+                        self._candidate_for(arguments.path),
+                        index=index,
+                    )
+
+                value = await local_io(symbols_worker)
+            else:
+                value = (
+                    await local_io(self._read_cached, arguments)
+                    if name == "read"
+                    else await local_io(self._read_local, handler, arguments)
+                )
             return json.dumps(value, ensure_ascii=False)
         handlers = {"write": self._mutate, "edit": self._mutate}
         if name in handlers:
@@ -765,12 +949,107 @@ class ToolGateway:
             return json.dumps(value, ensure_ascii=False)
         raise DomainError("unknown_tool", "Requested tool is not supported")
 
+    def _workspace_candidate(self, name):
+        target = self.path(name)
+        if not target.is_relative_to(self.scope.workspace) or sensitive_path(target):
+            raise DomainError("path_denied", "Path is outside the workspace")
+        return target
+
+    async def _load_skill(self, arguments):
+        from deep_harness.infrastructure.policies import PolicyLedger
+
+        binding = await PolicyLedger(self.receipts.store).get(self.session.id)
+        snapshot = ((binding or {}).get("snapshot") or {}).get("knowledge") or {"skills": []}
+        row = next(
+            (item for item in snapshot.get("skills", []) if item.get("name") == arguments.name),
+            None,
+        )
+        if row is None:
+            raise DomainError(
+                "skill_not_found",
+                "Skill is not available in this session's frozen knowledge snapshot",
+            )
+        body = render_skill_tier2(snapshot, arguments.name) or row.get("body", "")
+        if len(body) > 16000:
+            body = body[:16000] + "\n[skill body truncated]"
+        allowed: list[str] = []
+        try:
+            parsed = parse_standard_skill(row.get("body") or "")
+            allowed = list(parsed.allowed_tools or [])
+        except Exception:
+            for line in (row.get("body") or "").splitlines():
+                lowered = line.lower()
+                if lowered.startswith(("allowed-tools:", "allowed_tools:")):
+                    allowed = [
+                        part.strip()
+                        for part in re.split(r"[,\s]+", line.split(":", 1)[1])
+                        if part.strip()
+                    ]
+        unauthorized = [item for item in allowed if item not in self.session.tools]
+        return json.dumps(
+            {
+                "name": arguments.name,
+                "description": row.get("description", ""),
+                "content": body,
+                "allowed_tools": allowed,
+                "unauthorized_tools": unauthorized,
+                "note": (
+                    "Unauthorized tools listed by this skill are not callable in this session."
+                    if unauthorized
+                    else "Skill loaded; it can only guide use of already granted tools."
+                ),
+            },
+            ensure_ascii=False,
+        )
+
+    async def _annotate_read(self, call, arguments, result):
+        try:
+            payload = json.loads(result)
+        except (TypeError, ValueError):
+            return result
+        if not isinstance(payload, dict):
+            return result
+        try:
+            from deep_harness.runtime.context_kernel import ObservationIndex
+
+            history = await self.receipts.store.history(
+                self.session.id, admission_id=self.claim.admission.id
+            )
+            observation = ObservationIndex.from_messages(history)
+        except Exception:
+            return result
+        if call.name == "read":
+            first = payload.get("first_line", 1)
+            last = payload.get("last_line", first)
+            info = observation.duplicate_read(
+                payload.get("path"), int(first), int(last), payload.get("sha256")
+            )
+            if info:
+                payload = {**payload, **info}
+        elif call.name == "read_files" and isinstance(payload.get("files"), list):
+            rows = []
+            for row in payload["files"]:
+                if isinstance(row, dict) and row.get("path") and "error" not in row:
+                    first = row.get("first_line", 1)
+                    last = row.get("last_line", first)
+                    info = observation.duplicate_read(
+                        row["path"], int(first), int(last), row.get("sha256")
+                    )
+                    if info:
+                        row = {**row, **info}
+                rows.append(row)
+            payload = {**payload, "files": rows}
+        return json.dumps(payload, ensure_ascii=False)
+
     def _read_cached(self, arguments, *, output_chars=None):
         target = self.path(arguments.path)
         if not target.is_file() or sensitive_path(target):
             options = {} if output_chars is None else {"output_chars": output_chars}
             return read_file_evidence(
-                arguments, self.path, self._candidate_for(arguments.path), **options,
+                arguments,
+                self.path,
+                self._candidate_for(arguments.path),
+                **options,
             )
         stat = target.stat()
         revision = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
@@ -821,14 +1100,23 @@ class ToolGateway:
             return path
 
         if not self.scope.server_mode:
-            revision = await asyncio.to_thread(self.coding_workspace.revision) if (
-                self.coding_workspace is not None
-            ) else None
-            result = await navigate(root, current, arguments, candidate)
+            revision = (
+                await asyncio.to_thread(self.coding_workspace.revision)
+                if (self.coding_workspace is not None)
+                else None
+            )
+            try:
+                from deep_harness.infrastructure.lsp_pool import default_pool
+
+                result = await default_pool().navigate(root, current, arguments, candidate)
+            except Exception:
+                result = None
             if result is not None:
-                current_revision = await asyncio.to_thread(self.coding_workspace.revision) if (
-                    revision is not None
-                ) else None
+                current_revision = (
+                    await asyncio.to_thread(self.coding_workspace.revision)
+                    if (revision is not None)
+                    else None
+                )
                 if revision == current_revision:
                     return {"source": "lsp", "revision": revision, "matches": result}
         if arguments.query and arguments.operation != "diagnostics":
@@ -838,8 +1126,9 @@ class ToolGateway:
                 )
                 return {"source": "syntax", **result}
             result = await asyncio.to_thread(
-                            SearchFilesArgs(query=arguments.query, pattern="*" + current.suffix),
-                self.path, candidate,
+                SearchFilesArgs(query=arguments.query, pattern="*" + current.suffix),
+                self.path,
+                candidate,
             )
             return {"source": "text", **result}
         return {"source": "unavailable", "matches": []}
@@ -893,7 +1182,8 @@ class ToolGateway:
                     "path": patch.path,
                     "expected_sha256": patch.expected_sha256,
                     "sha256": hashlib.sha256(plan[target]).hexdigest()
-                    if plan[target] is not None else None,
+                    if plan[target] is not None
+                    else None,
                 }
                 for target, patch in targets.items()
             ]

@@ -22,13 +22,14 @@ from langsmith import tracing_context
 from deep_harness.application.tools import LOCAL_READS, redact_command_output, redact_shell_receipt
 from deep_harness.application.web_tools import WEB_TOOL_NAMES
 from deep_harness.domain.identity import fingerprint
-from deep_harness.domain.models import DomainError
+from deep_harness.domain.models import DomainError, is_coding_like
 from deep_harness.runtime.approval_checkpoint import pause_at_boundary
-from deep_harness.runtime.context import summarize
+from deep_harness.runtime.context import record_projection
 from deep_harness.runtime.images import image_content, included_ids
 from deep_harness.runtime.inference import normalized_usage, usage_totals
-from deep_harness.runtime.models import model_errors
-from deep_harness.server_config import number
+from deep_harness.runtime.loops import LoopSignal, detect_loops
+from deep_harness.runtime.models import from_langchain, model_errors, to_langchain
+from deep_harness.server_config import number, setting
 
 _ANALYSIS = re.compile(
     r"只读|项目总结|总结|分析项目|通读|代码结构|代码定位|查找|定位|搜索|检索|解释|"
@@ -121,6 +122,36 @@ def exploration_exhausted(messages):
     )
 
 
+def coding_loop_signal(messages, *, focused, read_threshold=None):
+    """Detect exploration loops in a coding turn, not only focused analysis turns.
+
+    ``focused_coding_turn`` requires the latest user message to look like a pure
+    analysis request. A prompt such as "检查失败原因并给出修改方案" mixes
+    analysis with an action word, so focused is False and the legacy
+    ``exploration_exhausted`` check was skipped — the model then re-read the
+    same file until the token budget was gone. The generalized detectors run
+    for every coding turn; only the broad ``read_saturation`` detector is
+    reserved for focused analysis turns.
+    """
+    signal = None
+    if setting("loops.enabled"):
+        signal = detect_loops(
+            messages,
+            repeated_threshold=int(number("loops.repeated_batch_threshold")),
+            oscillation_threshold=int(number("loops.path_oscillation_threshold")),
+            repeated_read_threshold=int(number("loops.repeated_read_threshold")),
+            repeated_search_threshold=int(number("loops.repeated_search_threshold")),
+            no_new_info_threshold=int(number("loops.no_new_info_threshold")),
+            no_progress_threshold=int(number("loops.no_progress_threshold")),
+            read_threshold=read_threshold,
+        )
+    if signal is not None:
+        return signal
+    if focused and exploration_exhausted(messages):
+        return LoopSignal("exploration_exhausted", "Exploration exhausted")
+    return None
+
+
 def coding_tool_excerpt(message, limit):
     content = message.content
     if len(content) <= limit:
@@ -138,48 +169,6 @@ def coding_tool_excerpt(message, limit):
             prefix = f"Command exit code: {exit_code}. Output tail:\n"
             return prefix + detail[-max(1, limit - len(prefix)):]
     return content[:limit] + "\n[Output excerpt]"
-
-
-def historical_coding_receipts(messages, limit):
-    """Give a later turn the facts that survive truncation, with their original tool references."""
-    rows = []
-    seen = set()
-    remaining = limit
-    for message in reversed(messages):
-        if not isinstance(message, ToolMessage) or not isinstance(message.content, str):
-            continue
-        if message.name not in {"bash", "edit", "write", "apply_patch", "merge_delegations"}:
-            continue
-        try:
-            payload = json.loads(message.content)
-        except ValueError:
-            continue
-        if not isinstance(payload, dict):
-            continue
-        if message.name == "bash" and type(payload.get("exit_code")) is int:
-            clean = message.model_copy(update={"content": redact_shell_receipt(message.content)})
-            if payload["exit_code"]:
-                row = coding_tool_excerpt(clean, 220)
-            else:
-                row = "Command exit code: 0"
-        else:
-            files = payload.get("files", [payload])
-            changed = [
-                f'{item["path"]} ({item.get("sha256") or item.get("status") or "observed"})'
-                for item in files[:6] if isinstance(item, dict) and item.get("path")
-            ]
-            if not changed:
-                continue
-            row = f'{message.name}: {", ".join(changed)}'
-        if row in seen:
-            continue
-        seen.add(row)
-        row = f"- {row} [tool call {message.tool_call_id}]"
-        if len(row) + 1 > remaining:
-            break
-        remaining -= len(row) + 1
-        rows.append(row)
-    return "\n".join(reversed(rows))
 
 
 def finalization_messages(messages, admission_id):
@@ -252,34 +241,41 @@ class HarnessGuardMiddleware(AgentMiddleware):
     async def _call(self, request, handler, *, queue_ms=0):
         owner = self.runtime
         totals = await usage_totals(owner.store, owner.session.id, owner.claim.admission.id)
+        handoff = await owner.continuation.check(owner, totals=totals)
+        if handoff is not None:
+            text = await owner.continuation.handoff_message(owner, handoff)
+            answer = AIMessage(
+                id=f"{owner.claim.admission.id}:handoff",
+                content=text,
+                additional_kwargs={"host_generated": True, "handoff": handoff},
+            )
+            return ModelResponse(result=[answer])
         original_tools = request.tools
-        coding = owner.session.harness == "coding" and not owner.delegation_id
+        coding = is_coding_like(owner.session.harness) and not owner.delegation_id
         focused = focused_coding_turn(request.messages, owner.session, coding)
         if focused:
             request = request.override(
                 tools=[tool for tool in request.tools if tool_name(tool) in FOCUSED_READS]
             )
 
-        projected, messages, prompt, digest, key = self._identity(
+        projected, messages, prompt, digest, key = await self._identity(
             request, original_tools, closing=False,
         )
         saved = await owner.receipts.model_result(key, digest)
         if saved is not None:
             return ModelResponse(result=[owner.message_from_receipt(saved)])
-        if request.tools == original_tools and owner.legacy_tool_specs:
-            legacy_digest = fingerprint({
-                "prompt": prompt, "messages": messages, "tools": owner.legacy_tool_specs,
-            })
-            legacy_key = f"{owner.claim.admission.id}:deep:model:{legacy_digest[:32]}"
-            saved = await owner.receipts.model_result(legacy_key, legacy_digest)
-            if saved is not None:
-                return ModelResponse(result=[owner.message_from_receipt(saved)])
 
         closing = False
         if coding and totals["model_calls"]:
             elapsed_remaining = (
                 owner.deadline - asyncio.get_running_loop().time()
                 if owner.deadline is not None else float("inf")
+            )
+            loop_signal = coding_loop_signal(
+                request.messages,
+                focused=focused,
+                read_threshold=int(number("loops.read_saturation_files"))
+                if focused else None,
             )
             closing = (
                 totals["model_calls"] >= owner.limits.max_model_calls - 1
@@ -290,7 +286,7 @@ class HarnessGuardMiddleware(AgentMiddleware):
                     number("harness_report.finalization_timeout_seconds"),
                     owner.limits.wall_seconds * 0.5,
                 )
-                or (focused and exploration_exhausted(request.messages))
+                or loop_signal is not None
             )
         if closing:
             system, note = finalization_messages(request.messages, owner.claim.admission.id)
@@ -303,17 +299,24 @@ class HarnessGuardMiddleware(AgentMiddleware):
                 model=closing_model, tools=[], tool_choice=None, system_message=system,
                 messages=[note],
             )
-            projected, messages, prompt, digest, key = self._identity(
+            projected, messages, prompt, digest, key = await self._identity(
                 closing_request, original_tools, closing=True,
             )
             saved = await owner.receipts.model_result(key, digest)
             if saved is not None:
                 return ModelResponse(result=[owner.message_from_receipt(saved)])
         request = projected
-        if totals["model_calls"] >= owner.limits.max_model_calls:
-            raise DomainError("budget_exhausted", "Model call limit reached")
-        if totals["total_tokens"] >= owner.limits.max_run_tokens:
-            raise DomainError("budget_exhausted", "Per-run token budget exhausted")
+        # `closing` is the bounded, tool-free exit reached at 85% of the budget
+        # (or on a loop signal). Cumulative exploration may already have crossed
+        # the hard ceiling: blocking this call would discard the report that was
+        # about to be committed and turn a graceful stop into "interrupted".
+        # Standard's `_finalize` already invokes with enforce_budget=False; the
+        # Deep guard applies the same rule here.
+        if not closing:
+            if totals["model_calls"] >= owner.limits.max_model_calls:
+                raise DomainError("budget_exhausted", "Model call limit reached")
+            if totals["total_tokens"] >= owner.limits.max_run_tokens:
+                raise DomainError("budget_exhausted", "Per-run token budget exhausted")
         image_turns = [
             (index, message.content, message.additional_kwargs["image_ids"])
             for index, message in enumerate(request.messages)
@@ -388,17 +391,42 @@ class HarnessGuardMiddleware(AgentMiddleware):
             canonical,
             append_to_history=owner.record_messages,
         )
-        if (await usage_totals(owner.store, owner.session.id, owner.claim.admission.id))[
-            "total_tokens"
-        ] > owner.limits.max_run_tokens:
+        post_totals = await usage_totals(owner.store, owner.session.id, owner.claim.admission.id)
+        if not closing and post_totals["total_tokens"] > owner.limits.max_run_tokens:
             raise DomainError("budget_exhausted", "Per-run token budget exceeded by model output")
         answer.id = key
         return response
 
-    def _identity(self, request, original_tools, *, closing):
+    async def _identity(self, request, original_tools, *, closing):
         owner = self.runtime
         prompt = request.system_message.model_dump(mode="json") if request.system_message else None
-        request, messages = self._project(request, prompt)
+        prompt_text = request.system_message.content if request.system_message else ""
+        if not isinstance(prompt_text, str):
+            prompt_text = json.dumps(prompt_text, ensure_ascii=False, default=str)
+        wires = []
+        for message in request.messages:
+            row = from_langchain(message)
+            if not row.get("id"):
+                row["id"] = "deep-msg:" + fingerprint(
+                    {key: row.get(key) for key in ("role", "content", "tool_call_id", "tool_calls")}
+                )[:16]
+            wires.append(row)
+        projected = await owner.context.project_context(
+            owner.claim,
+            prompt_text,
+            owner.tool_specs,
+            wires,
+            max_context_bytes=getattr(owner.model, "context_budget_bytes", None),
+        )
+        await record_projection(
+            owner.store,
+            owner.executions,
+            owner.runtime_state,
+            owner.claim,
+            projected,
+        )
+        messages = projected.messages
+        request = request.override(messages=[to_langchain(row) for row in messages])
         payload = {"prompt": prompt, "messages": messages, "tools": owner.tool_specs}
         if request.tools != original_tools or closing:
             payload.update(visible_tools=[tool_name(tool) for tool in request.tools],
@@ -406,98 +434,3 @@ class HarnessGuardMiddleware(AgentMiddleware):
         digest = fingerprint(payload)
         key = f"{owner.claim.admission.id}:deep:model:{digest[:32]}"
         return request, messages, prompt, digest, key
-
-    def _project(self, request, prompt):
-        owner = self.runtime
-        budget = getattr(owner.model, "context_budget_bytes", None)
-        original = [
-            message.model_copy(update={"content": redact_shell_receipt(message.content)})
-            if isinstance(message, ToolMessage) and message.name == "bash" else message
-            for message in request.messages
-        ]
-        if original != request.messages:
-            request = request.override(messages=original)
-        messages = [message.model_dump(mode="json") for message in original]
-        fixed = json.dumps(
-            {"prompt": prompt, "tools": request.tools}, ensure_ascii=False, default=str
-        )
-
-        char_limit = owner.limits.max_context_characters - len(fixed)
-        byte_limit = budget - len(fixed.encode()) if budget is not None else None
-
-        def fits(chars, size):
-            return chars <= char_limit and (byte_limit is None or size <= byte_limit)
-
-        rendered = [json.dumps(row, ensure_ascii=False, default=str) for row in messages]
-        chars = size = 2
-        first_turn = None
-        for index in range(len(original) - 1, -1, -1):
-            separator = 2 if index + 1 < len(original) else 0
-            chars += len(rendered[index]) + separator
-            size += len(rendered[index].encode()) + separator
-            if not fits(chars, size):
-                break
-            if index == 0:
-                return request, messages
-            previous = original[index - 1]
-            if (
-                isinstance(original[index], HumanMessage)
-                and isinstance(previous, AIMessage)
-                and not previous.tool_calls
-            ):
-                first_turn = index
-        if first_turn is not None:
-            retained = original[first_turn:]
-            retained_payload = messages[first_turn:]
-            user_history = [
-                {
-                    "role": "user",
-                    "content": message.content,
-                    "image_ids": message.additional_kwargs.get("image_ids", []),
-                }
-                for message in original[:first_turn]
-                if isinstance(message, HumanMessage)
-            ]
-            summary = summarize("", user_history, owner.limits.summary_characters)
-            note_text = f"Archived user inputs (historical context):\n{summary}" if summary else ""
-            variants = [note_text]
-            if owner.session.harness == "coding":
-                receipts = historical_coding_receipts(original[:first_turn], 1200)
-                if receipts:
-                    variants.insert(0, (
-                        note_text + "\nHistorical tool observations at earlier revisions "
-                        "(recheck before relying on them):\n" + receipts
-                    ).strip())
-            for text in filter(None, variants):
-                note = HumanMessage(id=f"deep-context:{fingerprint(text)}", content=text)
-                projected = [note.model_dump(mode="json"), *retained_payload]
-                history = json.dumps(projected, ensure_ascii=False, default=str)
-                if fits(len(history), len(history.encode())):
-                    return request.override(messages=[note, *retained]), projected
-            return request.override(messages=retained), retained_payload
-        if owner.session.harness == "coding":
-            latest_user = next(
-                (i for i in range(len(original) - 1, -1, -1)
-                 if isinstance(original[i], HumanMessage)
-                 and not str(original[i].id).endswith(":finalizing")),
-                0,
-            )
-            for cap, instruction_cap in ((1500, 12000), (300, 2000)):
-                retained = [
-                    message.model_copy(update={
-                        "content": coding_tool_excerpt(
-                            message, instruction_cap if message.name == "project_instructions"
-                            else cap,
-                        ),
-                    }) if isinstance(message, ToolMessage) and isinstance(message.content, str)
-                    else message
-                    for message in original[latest_user:]
-                ]
-                rows = [message.model_dump(mode="json") for message in retained]
-                history = json.dumps(rows, ensure_ascii=False, default=str)
-                if fits(len(history), len(history.encode())):
-                    return request.override(messages=retained), rows
-        raise DomainError(
-            "context_budget_exhausted",
-            "Deep current turn, tool outputs or schemas exceed the configured context budget",
-        )

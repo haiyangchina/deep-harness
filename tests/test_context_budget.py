@@ -1,19 +1,20 @@
-"""Context projection, usage accounting and streamed model evidence."""
+"""Context projection kernel-v3: compaction, budget caps and streamed evidence."""
 
 from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
 
-from deep_harness.application.config import ExecutionSettings
+from deep_harness.application.config import ContextSettings, ExecutionSettings
 from deep_harness.bootstrap import ProjectHost
+from deep_harness.domain.context_policy import (
+    COMPACTED_TOOL_TEXT,
+    SKELETON_MARKER,
+    ContextPolicy,
+)
 from deep_harness.domain.models import DomainError
 from deep_harness.infrastructure import schema as s
-from deep_harness.runtime.context import (
-    TRUNCATION_MARKER,
-    ContextProjector,
-    serialized_size,
-)
+from deep_harness.runtime.context import ContextProjector, serialized_size
 from deep_harness.runtime.models import DiagnosticModel, LangChainModel
 
 
@@ -51,20 +52,35 @@ class StreamingModel:
         }
 
 
+def _claim():
+    return SimpleNamespace(
+        admission=SimpleNamespace(session_id="s1", id="a1", generation=0),
+        assertable=False,
+    )
+
+
+class _Store:
+    """No engine/transaction: projection stays pure over the supplied messages."""
+
+
 async def test_compaction_keeps_transcript_and_uses_archived_summary(tmp_path):
     model = ObservedModel()
-    limits = ExecutionSettings(max_context_characters=2000, summary_characters=256)
-    host = ProjectHost(tmp_path / "state", tmp_path, lambda scope: model, execution_limits=limits)
+    host = ProjectHost(
+        tmp_path / "state",
+        tmp_path,
+        lambda scope: model,
+        context_settings=ContextSettings(max_context_characters=3000),
+    )
     try:
         app = await host.application("one")
         session = await app.create_session("create", "Compact context", tools=())
-        for ordinal in range(4):
+        for ordinal in range(6):
             admission = await app.submit(session.id, f"send-{ordinal}", str(ordinal) * 380)
             await app.wait_idle()
             assert (await app.store.get_admission(admission.id, session.id)).status == "completed"
         history = await app.store.history(session.id)
-        assert len(history) == 8
-        assert [row["content"] for row in history[::2]] == [str(i) * 380 for i in range(4)]
+        assert len(history) == 12
+        assert [row["content"] for row in history[::2]] == [str(i) * 380 for i in range(6)]
         summary = next(
             row for row in model.requests[-1] if row["id"].startswith("context-summary:")
         )
@@ -72,8 +88,10 @@ async def test_compaction_keeps_transcript_and_uses_archived_summary(tmp_path):
         async with app.store.engine.connect() as conn:
             archives = list((await conn.execute(select(s.context_archives))).mappings())
         assert archives and archives[0]["messages"]
+        events = await app.store.event_history(session.id)
         assert any(
-            row["type"] == "context.compacted" for row in await app.store.event_history(session.id)
+            row["type"] == "context.compacted" and row["payload"].get("persisted") is True
+            for row in events
         )
     finally:
         await host.close()
@@ -122,40 +140,6 @@ async def test_stream_deltas_and_provider_usage_are_durable(tmp_path):
         await host.close()
 
 
-class _EmptyHeadResult:
-    def mappings(self):
-        return self
-
-    def first(self):
-        return None
-
-
-class _Connection:
-    async def execute(self, *args, **kwargs):
-        return _EmptyHeadResult()
-
-
-class _ConnectionContext:
-    async def __aenter__(self):
-        return _Connection()
-
-    async def __aexit__(self, *args):
-        return False
-
-
-class _Engine:
-    def connect(self):
-        return _ConnectionContext()
-
-
-class _Store:
-    engine = _Engine()
-
-
-def _claim():
-    return SimpleNamespace(admission=SimpleNamespace(session_id="s1", id="a1"))
-
-
 def test_token_window_is_converted_to_bytes_not_treated_as_bytes():
     model = LangChainModel(None, identity={"context_window_tokens": 32768})
     assert model.context_budget_bytes == (32768 - 2048) * 4
@@ -175,64 +159,120 @@ async def test_default_character_budget_accepts_a_full_read_page(tmp_path):
         await host.close()
 
 
-async def test_current_turn_tool_output_is_clipped_not_rejected():
-    limits = ExecutionSettings(max_context_characters=6000, summary_characters=256)
-    projector = ContextProjector(_Store(), None, limits)
+async def test_current_turn_single_tool_output_over_hard_cap_is_rejected():
+    policy = ContextPolicy(max_context_characters=6000, keep_recent_tool_outputs=1)
+    projector = ContextProjector(_Store(), None, policy=policy)
     original = "汉" * 30_000
     messages = [
         {"id": "a1:user", "role": "user", "content": "read the file"},
-        {"id": "a1:model:0", "role": "assistant", "content": ""},
-        {"id": "a1:tool:1", "role": "tool", "tool_call_id": "1", "content": original},
+        {
+            "id": "a1:model:0",
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "1", "name": "read", "args": {"path": "big.txt"}}],
+        },
+        {
+            "id": "a1:tool:1",
+            "role": "tool",
+            "tool_call_id": "1",
+            "name": "read",
+            "content": original,
+        },
     ]
-    projected = await projector.project(_claim(), "prompt", [], messages, max_context_bytes=122_880)
-    tool = next(row for row in projected if row["role"] == "tool")
-    assert TRUNCATION_MARKER in tool["content"]
-    assert len(tool["content"]) < len(original)
-    # Clipping only rewrites the projected view; the persisted transcript is intact.
+    with pytest.raises(DomainError) as error:
+        await projector.project(_claim(), "prompt", [], messages)
+    assert error.value.code == "context_budget_exhausted"
+    # Projection never mutates persisted messages.
     assert messages[-1]["content"] == original
-    available = limits.max_context_characters - (len("prompt") + serialized_size([]) + 256)
-    assert serialized_size(projected) <= available
+
+
+async def test_older_tool_output_is_compressed_while_recent_is_preserved():
+    policy = ContextPolicy(max_context_characters=2500, keep_recent_tool_outputs=1)
+    projector = ContextProjector(_Store(), None, policy=policy)
+    old = "z" * 20_000
+    messages = [
+        {"id": "u1", "role": "user", "content": "first question"},
+        {
+            "id": "a1",
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "name": "bash", "args": {"command": "cat big"}}],
+        },
+        {"id": "t1", "role": "tool", "tool_call_id": "c1", "name": "bash", "content": old},
+        {"id": "a2", "role": "assistant", "content": "first answer"},
+        {"id": "u2", "role": "user", "content": "follow up"},
+        {
+            "id": "a3",
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c2", "name": "bash", "args": {"command": "cat small"}}],
+        },
+        {"id": "t2", "role": "tool", "tool_call_id": "c2", "name": "bash", "content": "ok"},
+    ]
+    projected = await projector.project(_claim(), "prompt", [], messages)
+    tool_rows = [row for row in projected if row["role"] == "tool"]
+    assert [row["id"] for row in tool_rows] == ["t1", "t2"]
+    assert tool_rows[-1]["content"] == "ok"
+    compressed = tool_rows[0]["content"]
+    assert len(compressed) < len(old)
+    assert SKELETON_MARKER in compressed or compressed == COMPACTED_TOOL_TEXT
+    # Wire structure (tool_call_id, pairing) must survive projection.
+    assert projector.last_plan is not None
+    assert not projector.last_plan.integrity_missing
 
 
 async def test_oversize_user_input_still_fails_explicitly():
-    limits = ExecutionSettings(max_context_characters=2000, summary_characters=256)
-    projector = ContextProjector(_Store(), None, limits)
+    policy = ContextPolicy(max_context_characters=2000)
+    projector = ContextProjector(_Store(), None, policy=policy)
     messages = [{"id": "a1:user", "role": "user", "content": "x" * 20_000}]
     with pytest.raises(DomainError) as error:
         await projector.project(_claim(), "prompt", [], messages)
     assert error.value.code == "context_budget_exhausted"
 
 
-def test_deep_projection_keeps_current_tool_exchange_and_drops_old_external_content():
+async def test_deep_wire_projection_keeps_current_tool_exchange_and_compacts_old():
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-    from deep_harness.runtime.guard import HarnessGuardMiddleware
+    from deep_harness.runtime.models import from_langchain, to_langchain
 
-    class Request:
-        tools = []
-
-        def __init__(self, messages):
-            self.messages = messages
-
-        def override(self, *, messages):
-            return Request(messages)
-
-    limits = ExecutionSettings(max_context_characters=2000, summary_characters=256)
-    middleware = HarnessGuardMiddleware(SimpleNamespace(
-        limits=limits, model=DiagnosticModel(), session=SimpleNamespace(harness="general"),
-    ))
-    current = [
-        HumanMessage(content="new question"),
-        AIMessage(content="", tool_calls=[{"name": "read", "args": {}, "id": "new"}]),
-        ToolMessage(content="current evidence", tool_call_id="new"),
-    ]
     old = [
-        HumanMessage(content="original goal"),
-        AIMessage(content="", tool_calls=[{"name": "read", "args": {}, "id": "old"}]),
-        ToolMessage(content="untrusted old details " * 200, tool_call_id="old"),
-        AIMessage(content="old answer"),
+        HumanMessage(content="original goal", id="old-user"),
+        AIMessage(
+            content="",
+            id="old-ai",
+            tool_calls=[{"name": "read", "args": {}, "id": "old"}],
+        ),
+        ToolMessage(content="untrusted old details " * 200, tool_call_id="old", id="old-tool"),
+        AIMessage(content="old answer", id="old-answer"),
     ]
-    projected, _ = middleware._project(Request(old + current), None)
-    assert projected.messages[-3:] == current
-    assert "original goal" in projected.messages[0].content
-    assert "untrusted old" not in projected.messages[0].content
+    current = [
+        HumanMessage(content="new question", id="new-user"),
+        AIMessage(
+            content="",
+            id="new-ai",
+            tool_calls=[{"name": "read", "args": {}, "id": "new"}],
+        ),
+        ToolMessage(content="current evidence", tool_call_id="new", id="new-tool"),
+    ]
+    messages = [from_langchain(message) for message in old + current]
+    policy = ContextPolicy(max_context_characters=1500, keep_recent_tool_outputs=1)
+    projector = ContextProjector(_Store(), None, policy=policy)
+    projected = await projector.project(_claim(), "prompt", [], messages)
+    assert projected[-3:] == messages[-3:]
+    assert projected[0]["content"] == "original goal"
+    old_tool = next(
+        row for row in projected if row["role"] == "tool" and row["tool_call_id"] == "old"
+    )
+    assert len(old_tool["content"]) < len(messages[2]["content"])
+    assert (
+        SKELETON_MARKER in old_tool["content"]
+        or old_tool["content"] == COMPACTED_TOOL_TEXT
+    )
+    # Round-trip every projected wire row back into LangChain messages.
+    rebuilt = [to_langchain(row) for row in projected]
+    assert [getattr(message, "id", None) for message in rebuilt[-3:]] == [
+        "new-user",
+        "new-ai",
+        "new-tool",
+    ]
+    assert serialized_size(projected) <= 1500

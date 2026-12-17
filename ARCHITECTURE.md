@@ -1,8 +1,8 @@
-# deep-harness v1.2.0 架构与技术实现
+# deep-harness v1.2.1 架构与技术实现
 
 deep-harness 是可在本机及服务器运行的通用 Agent 宿主。CLI、Windows 桌面端和同源浏览器工作台共享 Python 应用服务。一次用户输入进入业务库成为一条 admission，随后才交给运行图。模型生成工具提议，宿主决定工具是否获授权、是否需要批准、能否派发，以及结果是否需要人工对账。
 
-应用版本、业务库 schema 12、会话快照版本 4 和能力清单版本 2 各自演进。
+应用版本、业务库 schema 13、会话快照版本 5 和能力清单版本 4 各自演进。
 
 [Web 接口与业务扩展](IMPLEMENTATION_SPEC.md)和[单实例部署](deploy/README.md)记录服务器 Web、模型配置、Docker 隔离和业务扩展。
 
@@ -82,19 +82,18 @@ flowchart TB
 
 ## 3. Harness、模型与运行图
 
-| Harness | CLI / REST 默认执行路径 | 服务端派生核心工具 | 专业行为 |
+| Harness | 默认执行路径 | 工具授予 | 状态 |
 | --- | --- | --- | --- |
-| `general` | `standard` | 10 个完整核心工具 | 普通会话输出 |
-| `coding` | `deep` | 核心工具与编码专用工具 | 任务工作区、实现与只读调查和审查、验收和交付证据 |
-| `research` | `deep` | 7 个只读核心工具 | 研究引导和结构化报告，声明 research 委派类型 |
-| `research_web` | `deep` | 同一组 7 个只读核心工具 | 优先使用联网研究、补读和来源引用 |
+| `unified` | `deep` | 全部 23 个内置工具 | 唯一对用户界面公开的档位；按任务提示词选择分析/联网/实现策略 |
+| `general` | `standard` | 全集（Standard 下剔除委派工具） | 离线诊断逃生口，不在 UI 暴露 |
+| `coding` / `research` / `research_web` | `deep` | 与 `unified` 相同 | 兼容别名，创建时归一化为 `unified`；子代理类型名仍独立存在 |
 
-`HarnessSpec` 声明档位属性，`derive_grants()` 派生内置工具与显式扩展，能力 API 将二者发布给客户端。CLI 与桌面以 Harness 为入口。会话运行路径由后端根据 Harness 选择。专业 Harness 要求 Deep，Deep 要求 LangChain 模型适配器，显式 diagnostic 走 Standard 路径。
+`HarnessSpec` 声明档位属性，`derive_grants()` 对所有档位返回同一份完整内置工具集（`ALL_BUILTIN_TOOLS`），能力 API 只发布 `unified` 作为公开档位。安全边界由批准策略与路径作用域承担，不再靠工具子集限制。`normalize_harness()` 把旧档位名归一化，`is_coding_like()` 让 `unified` 复用全部编码任务路径（工作区、报告、收尾、重试）。Deep 要求 LangChain 聊天模型；无聊天能力的诊断后端在请求未显式指定档位时回退到 Standard。
 
-新建研究会话时，CLI、REST 和桌面均从 Harness 派生只读核心工具，可显式授权扩展。
+子代理按 `kind` 收敛工具与回传契约（`research` 返回有界 JSON 摘要、`review` 只读），父会话的全集授权不自动放大子代理权限。
 
-- **Standard** 用 `StateGraph` 编译 `model → tools → model` 循环，模型没有工具调用时结束。图按 session ID 保存 checkpoint。模型侧使用项目的持久上下文投影，按完整轮次归档并维护摘要；必要时缩减当前请求中的工具输出。业务 transcript 保留完整记录。
-- **Deep** 由 `HarnessRuntime` 构造 `create_deep_agent()`，`agent.py` 提供 profile 注册、提示及中间件辅助函数。图使用 SDK `StateBackend`，宿主文件读取、写入和终端通过项目工具进入 `ToolGateway`。`HarnessGuardMiddleware` 围绕模型调用检查 owner、暂停点、预算及回执，工具侧的审批和回执复用位于 `HarnessRuntime._tool()`。Deep 在请求时投影消息，裁减较早轮次并优先保留当前工具交换。两套路径的快照可共享 `persisted-v2` 标签，投影算法仍各自实现。
+- **Standard** 用 `StateGraph` 编译 `model → tools → model` 循环，模型没有工具调用时结束。图按 session ID 保存 checkpoint。模型侧使用项目的上下文投影（`ContextProjector` 门面 + `kernel-v3` 纯函数内核）：L0 原样、L1 骨架化、L2 证据账本为请求期变换，L3 整轮归档与 L4 显式重置在单事务中持久化 `context_heads`、`context_archives` 与 `context_compactions`；业务 transcript 保留完整记录。
+- **Deep** 由 `HarnessRuntime` 构造 `create_deep_agent()`，`agent.py` 提供 profile 注册、提示及中间件辅助函数。图使用 SDK `StateBackend`，宿主文件读取、写入和终端通过项目工具进入 `ToolGateway`。`HarnessGuardMiddleware` 围绕模型调用检查 owner、暂停点、预算及回执，工具侧的审批和回执复用位于 `HarnessRuntime._tool()`。两套引擎共享同一个 `kernel-v3` 上下文内核和静态前缀缓存观测；技能提示只注入 tier-1 元数据，正文通过 `load_skill` 按需加载。
 - **模型** 默认使用本机 Ollama `qwen3.5:9b`，窗口 32768 tokens，关闭 reasoning。OpenAI-compatible 使用 LangChain 适配器。确定性 `DiagnosticModel` 用于显式诊断和离线测试。应用同时约束模型调用次数、工具调用次数、累计 token 和主动运行时间。默认每次 admission 上限为 16 次模型调用、64 次工具调用、100000 tokens 和 600 秒，审批等待期间暂停累计主动运行时间。
 - **报告** 专业 Deep 会话的报告由宿主在图运行后解析和校验。Coding 先登记报告收尾检查点，使用真实命令退出码和文件 SHA-256 构造证据。首答为可读 Markdown 时直接保留正文并标记 `report_status=markdown`。无法取得可读答复时标记 `unavailable`，仍由宿主提供读取、修改和验收证据。
 
@@ -196,7 +195,7 @@ flowchart LR
 
 | 能力 | 技术实现 |
 | --- | --- |
-| 工作区读与搜索 | `read` 返回 UTF-8 内容、SHA-256 和行列游标。目录扫描跳过常见状态、构建和依赖目录，限制扫描量及输出。快照 v4 的 `search_files` 返回跨页游标及截断原因。 |
+| 工作区读与搜索 | `read` 返回 UTF-8 内容、SHA-256 和行列游标并登记读取观察（`duplicate_read`、`changed_since_last_read`）。目录扫描跳过常见状态、构建和依赖目录。独立 `WorkspaceIndex`（SQLite，按工作区哈希存放于 `<profile_home>/index/`，不存源码）加速 `search_files`、`symbols`、`repo_map`、`context_pack`；`search_files` 使用流式 ripgrep 与 v2 游标（`case_sensitive/mode/include/exclude/prefer/context_lines/backend/rank_reason`），不兼容旧游标。语言服务由 `LspPool` 管理进程池，无可用服务器时回退文本/语法路径。 |
 | 写入、编辑与补丁 | 同目录临时文件、刷新和原子替换。覆盖已有文件需基线哈希，`edit` 先精确匹配，必要时经 LF/CRLF 归一化定位唯一范围并保留 BOM。显式扩展 `apply_patch` 在写入前重新核验各文件及 hunks，逐文件记录进度。部分落盘后的失败需要对账。 |
 | 终端 | `bash` 根据平台选择 PowerShell 或 Bash，设置工作目录与精简环境，双流持续排空并限制保留量。超时或取消时清理进程组或 Windows Job。 |
 | 联网 | `web_search` 查候选，`web_fetch` 按页读正文，`web_extract` 批量读，`web_research` 在总时限内并发查询、评分去重、补抓和归并引用。Profile 共享并发限制、TTL 缓存和在途合并。公网直抓检查解析地址与重定向，限制大小和时间。正文用不可信内容包装进入工具结果。 |
@@ -208,7 +207,7 @@ flowchart LR
 
 ## 7. 长任务和委派
 
-**长任务**由 `JobService` 和 `JobLedger` 调度。提交计划后按阶段创建独立会话及稳定的输入标识。任务预算先按阶段分配，再与单 admission 的限制取较小值。同组允许规则约束下的最多两路只读阶段，跨组按顺序推进，阶段模型调用共享应用内的一把锁。后续阶段接收有界的已完成报告与引用。可配置最终独立验收命令，验收读取实际工具回执、退出码，以及受管写入和命令的顺序。暂停在后续模型或工具边界落 checkpoint，未知、未验证或中断的阶段由调度器标为需要处理。
+**长任务**由 `JobService` 和 `JobLedger` 调度。提交计划后按阶段创建独立会话及稳定的输入标识。任务预算先按阶段分配，再与单 admission 的限制取较小值。阶段支持显式 `depends_on` DAG；同组允许规则约束下的最多两路只读阶段，跨组按依赖与顺序推进，阶段模型调用共享应用内的一把锁。后续阶段接收有界续接包 `ContinuationPackage`（取代固定字数交接）与已完成报告引用。可配置最终独立验收命令，验收读取实际工具回执、退出码，以及受管写入和命令的顺序。暂停在后续模型或工具边界落 checkpoint，未知、未验证或中断的阶段由调度器标为需要处理；`retry_stage` 支持失败指纹与 `force=true`（不可越过作业硬预算与未决 `dispatched` effect）。`StopGate` 在存在 Task Ledger 或验收命令时检查未完成步骤与验证状态。长任务与调用方均可经 `schedules` 表登记周期计划，由宿主调度循环触发。Task Ledger 由 `task_plan` 工具维护，完成步骤需附证据引用。
 
 **委派**由显式授权的 `delegate_task` 和 `check_delegation` 驱动。同步委派构造带独立图 thread 的子运行实例，使用父 admission claim、预算及受限工具交集，子审批向父图传递。后台委派经宿主创建独立会话和 admission，有自己的执行预算，支持查询、追加指令和停止。委派类型由 HarnessSpec 声明，运行时使用专用提示和持久台账。
 
@@ -228,9 +227,9 @@ flowchart LR
 
 | 领域 | 当前边界 |
 | --- | --- |
-| 执行框架 | 专业档位走 Deep，通用档位默认走 Standard。Deep 使用请求级上下文投影，图内文件使用 SDK `StateBackend`。Standard 使用持久整轮归档。 |
+| 执行框架 | 公开档位统一为 `unified`（默认 Deep），`general` 仅为诊断逃生口走 Standard。两引擎共享 `kernel-v3` 上下文内核（L0–L4 漏斗、静态前缀缓存计量与 `ContinuationPackage`），Deep 图内文件使用 SDK `StateBackend`。 |
 | 可靠性 | 双库、模型回执和工具台账提供可追踪的恢复边界。外部调用的实际结果可能早于回执持久化，出现未知结果时由人工对账。 |
-| 工作区 | 文件工具受路径和哈希约束。本地 Shell 使用当前用户权限，Web Shell 在配置的 Docker 工作区运行。搜索按文件扫描，多文件补丁逐文件原子替换。 |
+| 工作区 | 文件工具受路径和哈希约束。本地 Shell 使用当前用户权限，Web Shell 在配置的 Docker 工作区运行。搜索优先流式 ripgrep 与独立 `WorkspaceIndex`，多文件补丁逐文件原子替换。工作区索引不进入 Profile 归档，恢复后按需重建。 |
 | 部署 | Web 单 worker 持有实例状态卷。每个 Profile 由独立 owner 持有。Web 访问范围由部署网络界定，访问者共享实例状态和操作能力。 |
 | 实验集成 | Pi 搜索受供应商、公网和本机 Node 运行条件影响。显式启用的第三方 MCP 和远端提取由所配置服务决定运行范围。 |
 

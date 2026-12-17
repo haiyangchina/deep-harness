@@ -117,6 +117,45 @@ def path_oscillation(messages, *, threshold: int = 3) -> LoopSignal | None:
     return None
 
 
+def repeated_read(messages, *, threshold: int = 5) -> LoopSignal | None:
+    """Detect re-reading the same path many times within one turn.
+
+    ``repeated_batch`` only matches identical argument batches and
+    ``read_saturation`` only counts *distinct* paths, so neither sees the common
+    analysis loop of paging through one large document with different ranges.
+    Writes to the same path reset the streak: read/edit/read is normal coding.
+    """
+    streak_path: str | None = None
+    streak = 0
+    for message in _current_turn(messages):
+        calls = _tool_calls(message)
+        if not calls:
+            continue
+        names = {call["name"] for call in calls}
+        reads = [call for call in calls if call["name"] in {"read", "read_files", "list_files"}]
+        writes = names & {"write", "edit", "apply_patch", "merge_delegations"}
+        paths: set[str] = set()
+        for call in reads:
+            args = call["args"]
+            if not isinstance(args, dict):
+                continue
+            if args.get("path"):
+                paths.add(str(args["path"]))
+            for item in args.get("files", []) or []:
+                if isinstance(item, dict) and item.get("path"):
+                    paths.add(str(item["path"]))
+        sole = next(iter(paths)) if len(paths) == 1 else None
+        if writes or sole is None or sole != streak_path:
+            streak_path, streak = sole, 1 if sole and not writes else 0
+            if not streak:
+                continue
+        else:
+            streak += 1
+        if streak >= threshold:
+            return LoopSignal("repeated_read", f"Repeated read on {streak_path}")
+    return None
+
+
 def read_saturation(messages, *, threshold: int = 12) -> LoopSignal | None:
     """Detect reading many distinct files in one analysis turn without stopping.
 
@@ -139,17 +178,115 @@ def read_saturation(messages, *, threshold: int = 12) -> LoopSignal | None:
     return None
 
 
+def repeated_search(messages, *, threshold: int = 3) -> LoopSignal | None:
+    """Detect the same search request repeated many times in one turn."""
+    counts: dict[str, int] = {}
+    last_query = ""
+    for message in _current_turn(messages):
+        for call in _tool_calls(message):
+            if call["name"] not in {"search_files", "context_pack", "symbols"}:
+                continue
+            args = call["args"]
+            if isinstance(args, dict):
+                normalized = {
+                    key: value
+                    for key, value in args.items()
+                    if key not in {"cursor", "max_results"}
+                }
+                last_query = str(args.get("query") or args.get("question") or "")
+            else:
+                normalized = {"args": args}
+            digest = fingerprint({"name": call["name"], "args": normalized})
+            counts[digest] = counts.get(digest, 0) + 1
+            if counts[digest] >= threshold:
+                return LoopSignal(
+                    "repeated_search",
+                    f"Repeated {call['name']} request: {last_query[:80]}",
+                )
+    return None
+
+
+def no_new_info(messages, *, threshold: int = 2) -> LoopSignal | None:
+    """Detect consecutive tool results returning identical content."""
+    streak = 0
+    last_digest: str | None = None
+    for message in _current_turn(messages):
+        row = _as_dict(message)
+        if row.get("role") != "tool":
+            continue
+        content = row.get("content", "")
+        digest = fingerprint(content if isinstance(content, str) else str(content))
+        if digest == last_digest:
+            streak += 1
+        else:
+            last_digest = digest
+            streak = 1
+        if streak >= threshold:
+            return LoopSignal("no_new_info", "Tool results repeated without new information")
+    return None
+
+
+_PROGRESS_TOOLS = frozenset({
+    "read",
+    "read_files",
+    "search_files",
+    "context_pack",
+    "symbols",
+    "repo_map",
+    "list_files",
+    "code_navigation",
+})
+
+
+def read_without_progress(messages, *, threshold: int = 6) -> LoopSignal | None:
+    """Detect many exploration calls without an edit or answer-producing step."""
+    reads = 0
+    for message in _current_turn(messages):
+        row = _as_dict(message)
+        if row.get("role") == "tool":
+            continue
+        calls = _tool_calls(message)
+        if not calls:
+            content = row.get("content")
+            if row.get("role") == "assistant" and isinstance(content, str) and content.strip():
+                reads = 0
+            continue
+        for call in calls:
+            if call["name"] in _PROGRESS_TOOLS:
+                reads += 1
+            elif call["name"] in {"write", "edit", "apply_patch", "bash", "merge_delegations"}:
+                reads = 0
+        if reads >= threshold:
+            return LoopSignal(
+                "read_without_progress",
+                f"{reads} exploration calls without progress",
+            )
+    return None
+
+
 def detect_loops(
     messages,
     *,
     repeated_threshold: int = 2,
     oscillation_threshold: int = 3,
     read_threshold: int | None = None,
+    repeated_read_threshold: int | None = None,
+    repeated_search_threshold: int | None = None,
+    no_new_info_threshold: int | None = None,
+    no_progress_threshold: int | None = None,
 ) -> LoopSignal | None:
     """Run all detectors, returning the first signal in priority order."""
     for signal in (
         repeated_batch(messages, threshold=repeated_threshold),
         path_oscillation(messages, threshold=oscillation_threshold),
+        repeated_read(messages, threshold=repeated_read_threshold)
+        if repeated_read_threshold else None,
+        repeated_search(messages, threshold=repeated_search_threshold)
+        if repeated_search_threshold else None,
+        no_new_info(messages, threshold=no_new_info_threshold)
+        if no_new_info_threshold else None,
+        read_without_progress(messages, threshold=no_progress_threshold)
+        if no_progress_threshold else None,
         read_saturation(messages, threshold=read_threshold) if read_threshold else None,
     ):
         if signal is not None:

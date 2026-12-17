@@ -94,6 +94,7 @@ export interface CapabilityManifest {
   capabilities: CapabilitySpec[]
   core_tools: string[]
   read_only_core: string[]
+  all_builtin_tools?: string[]
   extensions: string[]
   access_scopes?: AccessScope[]
   permission_modes?: PermissionModeSpec[]

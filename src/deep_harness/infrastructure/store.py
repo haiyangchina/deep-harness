@@ -349,6 +349,7 @@ class BusinessStore:
         text: str,
         artifact_ids: tuple[str, ...] = (),
         image_ids: tuple[str, ...] = (),
+        metadata: dict | None = None,
     ) -> Admission:
         if session.profile_id != self.profile_id or session.principal != principal:
             raise DomainError("scope_mismatch", "Input does not belong to this profile/principal")
@@ -403,6 +404,7 @@ class BusinessStore:
                         "role": "user",
                         "content": text,
                         **({"image_ids": list(image_ids)} if image_ids else {}),
+                        **({} if metadata is None else dict(metadata)),
                     },
                 )
             )

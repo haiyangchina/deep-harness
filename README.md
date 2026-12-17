@@ -1,4 +1,4 @@
-# deep-harness v1.2.0
+# deep-harness v1.2.1
 
 deep-harness 是可在本机或服务器运行的 Python Agent 宿主，提供 CLI、Windows 桌面端、免登录浏览器工作台和 REST/SSE API。CLI 默认使用本机 Ollama 的 `qwen3.5:9b`。各入口复用统一的会话授权、审批、回执和恢复机制。
 
@@ -108,9 +108,9 @@ deep-harness --state-dir .state --workspace . --provider diagnostic chat "/read 
 deep-harness --help
 ```
 
-`general` 使用 Standard LangGraph 循环，`coding`、`research` 和 `research_web` 使用 Deep Agents。研究模式使用只读内置工具，`--read-only` 可约束通用会话。专业模式需要 LangChain 模型适配器。确定性诊断后端需显式选择，用于离线测试。
+所有新会话统一使用 `unified` 档位与 Deep Agents，默认授予全部内置工具（文件读写、命令、联网、符号地图、子 Agent 等）。不再有任务类型选择，也不再有只读研究档位：安全边界由批准模式与路径权限承担，而不是靠隐藏工具。`general` 仅作为离线诊断后端（无 LangChain 聊天模型）的 Standard 逃生口保留，不再出现在桌面 UI；`--harness` 与 `--read-only` 仅作为兼容别名保留（前者归一化到 `unified`，后者为无操作）。工具集在创建会话时固定为全集，模型按任务自行选择使用。
 
-本地 CLI 的模型会话和桌面新会话默认采用 `coding`。新建本地编码会话时自动授予补丁、项目指令和子 Agent 工具。调查与审查子 Agent 使用只读仓库工具。承担修改的子 Agent 同步执行并继承父任务的审批、预算和工作区。模型在验收命令上设置 `purpose=verify`，宿主记录退出码和命令执行前后所观察到的文件版本。桌面可逐文件查看本轮差异，CLI 的 `diff` 可输出保存的文本差异。
+调查与审查子 Agent 仍按 `research`/`coding`/`review` 类型收敛各自的工具与回传契约，承担修改的子 Agent 同步执行并继承父任务的审批、预算和工作区。模型在验收命令上设置 `purpose=verify`，宿主记录退出码和命令执行前后所观察到的文件版本。桌面可逐文件查看本轮差异，CLI 的 `diff` 可输出保存的文本差异。
 
 本地新建编码任务默认使用当前项目目录，分析和修改可在同一会话完成。并行开发时可在桌面新建会话选择隔离方式，或使用 `--workspace-mode worktree|copy|auto`。Git 工作树从已有提交创建，当前未提交改动留在源目录。项目副本带入工作区中可观测的未提交改动。`auto` 在仓库根目录有可用提交时选择 worktree，否则使用项目副本。可用 `--verify-command "命令"` 指定验收命令。只有该命令在任务根目录执行并与当前版本匹配，才会得到通过状态。
 
@@ -132,13 +132,16 @@ CLI 回传会话、输入和审批信息。从同一个工作区、状态目录�
 
 | 类别 | 工具 |
 | --- | --- |
-| 文件读取与检索 | `read`、`list_files`、`search_files` |
-| 文件写入与编辑 | `write`、`edit` |
+| 文件读取与检索 | `read`、`list_files`、`read_files`、`search_files`、`symbols`、`repo_map`、`code_navigation`、`context_pack` |
+| 文件写入与编辑 | `write`、`edit`、`apply_patch` |
 | 本机命令 | `bash` |
 | 联网研究 | `web_search`、`web_fetch`、`web_extract`、`web_research` |
-| 显式扩展 | `apply_patch`、`save_memory`、Deep 委派、已配置 MCP 工具 |
+| 上下文与任务 | `load_skill`、`task_plan` |
+| 显式扩展 | `save_memory`、`delegate_task`、`check_delegation`、`merge_delegations`、已配置 MCP 工具 |
 
 `ask` 对有风险的操作逐项确认。默认采用该模式。`auto` 允许同一次输入内复用工作区写入或终端批准，敏感路径、工作区外、联网和持久状态写入仍逐项审批。`full` 需要显式风险确认，只对会话已有授权生效。文件工具拒绝直接读取宿主状态目录，Shell 以当前系统用户权限运行。MCP 服务的实际行为由对应服务决定。
+
+上下文由 `kernel-v3` 策略内核按 L0–L4 压缩漏斗管理：L1 骨架化与 L2 证据账本为请求期投影，L3 整轮归档与 L4 重置在单个事务中持久化 `context_heads` / `context_archives` / `context_compactions`。静态前缀按摘要指纹复用，`context.compact` 事件记录缓存与预算观测。CLI 提供 `context` / `compact` 子命令，REST 提供会话 `context`、`compact`、`continue`、`task` 与 `schedules` 端点。
 
 `read` 返回内容、SHA-256 和行列游标。`write` 覆盖已有文件时须提供基线哈希。`edit` 支持唯一文本匹配并保留其余内容。多文件补丁应用前检查全部基线，逐文件记录写入。`bash` 默认按平台选择 PowerShell 或 Bash，限制时间和输出并清理受管进程树。
 

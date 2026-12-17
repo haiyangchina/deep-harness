@@ -183,6 +183,7 @@ class RepoMapResult:
     symbols_indexed: int
     truncated: bool = False
     digest: str = ""
+    scope: str = "full"
 
 
 def build_result(

@@ -81,6 +81,9 @@ def test_core_grant_has_no_special_case_commands():
         "write",
         "edit",
         "bash",
+        "context_pack",
+        "load_skill",
+        "task_plan",
         *WEB_TOOLS,
     }
     definition = next(spec for spec in tool_definitions(("bash",)) if spec["name"] == "bash")

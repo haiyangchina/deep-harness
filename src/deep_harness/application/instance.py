@@ -8,12 +8,13 @@ from filelock import FileLock, Timeout
 from jsonschema import Draft202012Validator
 
 from deep_harness.application.config import ExecutionSettings, load_telemetry_settings
+from deep_harness.application.harness_spec import normalize_harness
 from deep_harness.application.instance_config import WorkspaceSettings
 from deep_harness.application.jobs import ConfiguredStep, CreateJob, StagePlan
 from deep_harness.application.workspace import CODING_RESEARCH_TOOLS, READ_TOOLS
 from deep_harness.bootstrap import ProjectHost
 from deep_harness.domain.identity import fingerprint
-from deep_harness.domain.models import DomainError
+from deep_harness.domain.models import DomainError, is_coding_like
 from deep_harness.infrastructure.connectors import HttpTools
 from deep_harness.infrastructure.web.projects import LocalProjects
 from deep_harness.infrastructure.web.settings import WebSettings
@@ -229,13 +230,18 @@ class InstanceHost:
             raise DomainError("workspace_not_found", "Workspace is not configured")
         return await host.application(workspace_id)
 
-    def tool_names(self, workspace_id, tools, *, managed_coding=False):
+    def available_tools(self, workspace_id, *, managed_coding=False):
+        """Full tool set permitted by this server workspace's boundary."""
         workspace = self.workspaces[workspace_id]
         available = set(READ_TOOLS) | set(workspace.mcp_tools) | set(self.connectors.catalog)
         if workspace.mode == "sandbox":
             available.add("bash")
             if managed_coding:
                 available.update(SANDBOX_CODING)
+        return available
+
+    def tool_names(self, workspace_id, tools, *, managed_coding=False):
+        available = self.available_tools(workspace_id, managed_coding=managed_coding)
         resolved = tuple(self.connectors.public_names.get(tool, tool) for tool in tools)
         if set(resolved) - available:
             raise DomainError("tool_denied", "Agent requests tools outside this workspace")
@@ -252,33 +258,37 @@ class InstanceHost:
         if body.agent_id and agent is None:
             raise DomainError("agent_not_found", "Agent is not configured")
         if agent:
-            harness = agent.harness
             model_id = body.model_id or agent.model
             prompt = agent.instructions
         else:
-            harness = body.harness
             model_id = body.model_id
             prompt = body.prompt
-        managed_coding = harness == "coding" and self.workspaces[workspace_id].mode == "sandbox"
-        defaults = SANDBOX_CODING if managed_coding else ()
+        model_id = model_id or self.models.default
+        harness = normalize_harness(body.harness)
+        # The unified tier needs a real LangChain chat model. Diagnostic/offline
+        # backends fall back to Standard even when they advertise tool_calls.
+        if (
+            harness != "general"
+            and "harness" not in body.model_fields_set
+            and (
+                not hasattr(self.models.get(model_id), "model")
+                or "tool_calls" not in self.models.capabilities(model_id)
+            )
+        ):
+            harness = "general"
+        managed_coding = is_coding_like(harness) and self.workspaces[workspace_id].mode == "sandbox"
+        available = self.available_tools(workspace_id, managed_coding=managed_coding)
+        if is_coding_like(harness):
+            defaults = tuple(sorted(available))
+        else:
+            defaults = SANDBOX_CODING if managed_coding else ()
         requested = agent.tools if agent else (defaults if body.tools is None else body.tools)
         tools = self.tool_names(workspace_id, requested, managed_coding=managed_coding)
-        if harness in {"research", "research_web"} and any(
-            name not in READ_TOOLS
-            and (
-                name not in self.connectors.definitions or self.connectors.definitions[name].writes
-            )
-            for name in tools
-        ):
-            raise DomainError("tool_denied", "Research agents only use read-only tools")
-        model_id = model_id or self.models.default
-        model = self.models.get(
+        self.models.get(
             model_id,
             tools=bool(tools),
             required=agent.required_capabilities if agent else ("text",),
         )
-        if harness != "general" and not hasattr(model, "model"):
-            raise DomainError("model_capability", "This Harness requires a LangChain chat model")
         return await app.create_session(
             body.request_id,
             prompt,

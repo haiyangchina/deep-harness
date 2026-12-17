@@ -84,7 +84,7 @@ async def test_deep_harness_and_delegation_catalog_are_authentic_session_fields(
                 },
             )
             assert created.status_code == 200
-            assert created.json()["harness"] == "research"
+            assert created.json()["harness"] == "unified"
             route = f"/profiles/one/sessions/{created.json()['id']}/delegations"
             assert (await client.get(route)).status_code == 401
             assert (await client.get(route, headers=headers)).json() == {"delegations": []}
@@ -222,7 +222,8 @@ async def test_authenticated_knowledge_routes_freeze_new_session_prompt(tmp_path
             )
             assert created.status_code == 200
             assert created.json()["engine"] == "deep"
-            assert "Use one sentence." in created.json()["prompt"]
+            assert "concise: Brief answers" in created.json()["prompt"]
+            assert "Use one sentence." not in created.json()["prompt"]
             assert "用户喜欢中文" in created.json()["prompt"]
             found = await client.get(route + "/memories/search?q=中文", headers=headers)
             assert found.json()["memories"][0]["id"] == memory.json()["id"]

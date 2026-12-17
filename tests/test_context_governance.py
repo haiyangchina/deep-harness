@@ -1,10 +1,9 @@
-"""Tests for evidence-ledger micro-compaction and cache observability."""
+"""Tests for evidence-ledger extraction and cache observability."""
 
 import json
 
 from deep_harness.domain.cache_metrics import CacheMeter, CacheObservation
 from deep_harness.domain.evidence_ledger import extract_evidence
-from deep_harness.runtime.context import micro_compact
 
 
 def test_evidence_ledger_keeps_path_line_and_exit_codes():
@@ -40,29 +39,6 @@ def test_evidence_ledger_respects_char_limit():
     ]
     ledger = extract_evidence(messages, limit_chars=40)
     assert len(ledger) <= 40
-
-
-def test_micro_compact_keeps_tool_message_slots():
-    messages = [
-        {"id": "u", "role": "user", "content": "q"},
-        {"id": "a", "role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]},
-        {"id": "t", "role": "tool", "name": "bash", "tool_call_id": "c1",
-         "content": json.dumps({"exit_code": 0})},
-        {"id": "a2", "role": "assistant", "content": "done"},
-    ]
-    result = micro_compact(messages, fits=lambda _: True, ledger_chars=200)
-    assert result is not None
-    assert [m["role"] for m in result[:4]] == ["user", "assistant", "tool", "assistant"]
-    assert result[2]["content"] == "[compacted; see evidence ledger]"
-    assert any("Compacted tool evidence" in m.get("content", "") for m in result)
-
-
-def test_micro_compact_returns_none_when_no_fit():
-    messages = [
-        {"id": "u", "role": "user", "content": "q"},
-        {"id": "t", "role": "tool", "content": json.dumps({"exit_code": 0})},
-    ]
-    assert micro_compact(messages, fits=lambda _: False, ledger_chars=200) is None
 
 
 def test_cache_observation_hit_and_invalidation():

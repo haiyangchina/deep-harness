@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from deep_harness.application.capabilities import derive_grants
+from deep_harness.application.harness_spec import normalize_harness
 from deep_harness.application.workspace import PROJECT_PROMPT
 from deep_harness.domain.images import MAX_IMAGE_BYTES, MAX_IMAGES
 from deep_harness.domain.models import DomainError
@@ -39,28 +40,21 @@ async def select_session(app, args):
         if args.harness and args.harness != session.harness:
             raise DomainError("immutable_harness", "Existing session harness cannot be changed")
         return session
-    if args.read_only and (
-        args.allow_memory
-        or args.allow_delegation
-        or args.allow_patch
-        or args.mcp_tool
-    ):
-        raise DomainError("immutable_grants", "--read-only cannot be combined with extra grants")
-    harness = args.harness or (
-        "coding" if not args.read_only and hasattr(app.model, "model") else "general"
-    )
-    extensions = []
-    if args.allow_patch:
-        extensions.append("apply_patch")
-    if args.allow_memory:
-        extensions.append("save_memory")
-    if args.allow_delegation:
-        extensions.append("delegate_task")
-    grant_harness = "research" if args.read_only else harness
-    tools = derive_grants(grant_harness, extensions, args.mcp_tool)
+    # A single unified harness: all tools are granted and --read-only / per-tool
+    # extension flags are accepted only for wire compatibility.
+    if args.harness is None:
+        harness = "unified" if hasattr(app.model, "model") else "general"
+    else:
+        harness = normalize_harness(args.harness)
+    tools = derive_grants(harness, (), args.mcp_tool)
     # The execution kernel is derived from the harness tier, never chosen by the
     # operator. Specialised tiers require the unified deepagents kernel.
     engine = "deep" if harness != "general" else "standard"
+    if engine != "deep":
+        tools = tuple(
+            name for name in tools
+            if name not in {"delegate_task", "check_delegation", "merge_delegations"}
+        )
     return await app.create_session(
         str(uuid4()),
         PROJECT_PROMPT,
@@ -396,8 +390,20 @@ async def permissions(app, args):
     return 0
 
 
+async def context(app, args):
+    display(await app.context_view(args.session))
+    return 0
+
+
+async def compact(app, args):
+    display(await app.compact_session(args.session, args.mode))
+    return 0
+
+
 COMMANDS = {
     "permissions": permissions,
+    "context": context,
+    "compact": compact,
     "sessions": list_sessions,
     "inspect": inspect_session,
     "diff": coding_diff,

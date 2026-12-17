@@ -7,37 +7,42 @@ import time
 from contextlib import AsyncExitStack, nullcontext
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 from filelock import FileLock, Timeout
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-from deep_harness.application.capabilities import (
-    HARNESSES,
-    READ_ONLY_HARNESSES,
-    derive_grants,
-)
+from deep_harness.application.capabilities import HARNESSES, derive_grants
 from deep_harness.application.coding_evidence import coding_evidence, reading_evidence
-from deep_harness.application.config import ExecutionSettings, TelemetrySettings
+from deep_harness.application.config import (
+    ContextSettings,
+    ExecutionSettings,
+    TelemetrySettings,
+    load_context_settings,
+    load_stop_gate_settings,
+)
 from deep_harness.application.curation import CurationService, auto_curation_enabled
 from deep_harness.application.development_processes import DevelopmentProcesses
+from deep_harness.application.harness_spec import normalize_harness
 from deep_harness.application.hooks import HookBus
 from deep_harness.application.jobs import JobService
 from deep_harness.application.lifecycle import drain_tasks, mutation
 from deep_harness.application.rewind import RewindLedger
+from deep_harness.application.schedules import ScheduleService
 from deep_harness.application.scopes import ProfileResolver
 from deep_harness.application.session_deletion import SessionDeletion
 from deep_harness.application.session_runtime import SessionRuntime
-from deep_harness.application.tools import TOOL_ARGUMENTS
+from deep_harness.application.tools import TOOL_ARGUMENTS, tool_definitions
 from deep_harness.application.workspace import (
     CODING_RESEARCH_TOOLS,
     CODING_TOOLS,
-    MUTATING_TOOLS,
     READ_TOOLS,
 )
+from deep_harness.domain.context_policy import ContextPolicy
 from deep_harness.domain.identity import fingerprint
 from deep_harness.domain.images import MAX_IMAGES
-from deep_harness.domain.models import DomainError
+from deep_harness.domain.models import DomainError, is_coding_like
 from deep_harness.infrastructure.archives import create_archive, restore_archive
 from deep_harness.infrastructure.artifacts import ArtifactStore
 from deep_harness.infrastructure.change_bundles import BundleStore
@@ -47,7 +52,7 @@ from deep_harness.infrastructure.executions import ExecutionLedger
 from deep_harness.infrastructure.knowledge import (
     KnowledgeStore,
     parse_standard_skill,
-    render_prompt,
+    render_prompt_layered,
 )
 from deep_harness.infrastructure.leases import acquire_lease
 from deep_harness.infrastructure.permissions import change_permissions
@@ -59,6 +64,7 @@ from deep_harness.infrastructure.task_workspaces import TaskWorkspaces, finish_i
 from deep_harness.infrastructure.telemetry import JsonLinesExporter, TelemetryService
 from deep_harness.infrastructure.web import WebClient
 from deep_harness.infrastructure.web.settings import WebSettings
+from deep_harness.runtime.context import ContextProjector
 from deep_harness.runtime.deep import HarnessRuntime
 from deep_harness.runtime.delivery_graph import dispatch_delivery
 from deep_harness.runtime.mcp import McpRegistry
@@ -90,6 +96,7 @@ class ProfileApplication:
         executor=None,
         upload_limit=None,
         telemetry_settings=None,
+        context_settings=None,
     ):
         self.scope = scope
         self.workspaces = TaskWorkspaces(scope)
@@ -105,6 +112,7 @@ class ProfileApplication:
         self.artifacts = ArtifactStore(self.store, upload_limit) if upload_limit else None
         self.executions = ExecutionLedger(self.store)
         self.jobs = JobService(self)
+        self.schedules = ScheduleService(self)
         self.delegations = DelegationLedger(self.store, self.executions)
         self.receipts = ReceiptLedger(self.store, self.executions)
         self.telemetry_settings = telemetry_settings or TelemetrySettings()
@@ -125,8 +133,16 @@ class ProfileApplication:
         self.mcp = McpRegistry(scope, objects=mcp_objects, connectors=connectors)
         self.web = web_client or WebClient(web_settings or WebSettings())
         self.limits = execution_limits or ExecutionSettings()
+        self.context_settings = context_settings or load_context_settings()
         self.sessions = SessionRuntime(
-            self.store, scope, model, self.limits, self.mcp, self.web.settings, models
+            self.store,
+            scope,
+            model,
+            self.limits,
+            self.mcp,
+            self.web.settings,
+            models,
+            context_settings=self.context_settings,
         )
         self.resources = AsyncExitStack()
         self.tasks: set[asyncio.Task] = set()
@@ -180,6 +196,7 @@ class ProfileApplication:
             if self.recover_queued:
                 for job in await self.jobs.ledger.list(recoverable_only=True):
                     self.jobs.kick(job["id"], wake_existing=True)
+            await self.schedules.start()
         except BaseException:
             await self.resources.aclose()
             raise
@@ -192,6 +209,7 @@ class ProfileApplication:
             self.closing = True
         async with self.jobs.lock:
             await self.jobs.ledger.pause_running()
+        await self.schedules.stop()
         await drain_tasks(self.tasks | self.mutations, grace_seconds)
         await drain_tasks(self.tasks, 0)
         await self.development.close()
@@ -214,9 +232,11 @@ class ProfileApplication:
         workspace_mode=None,
         verification_command=None,
     ):
+        harness = normalize_harness(harness)
+        coding_like = is_coding_like(harness)
         managed_sandbox = self.scope.server_mode == "sandbox" and workspace_mode == "copy"
         if (workspace_mode or verification_command) and (
-            harness != "coding" or (self.scope.server_mode and not managed_sandbox)
+            not coding_like or (self.scope.server_mode and not managed_sandbox)
         ):
             raise DomainError("workspace_mode", "Workspace mode is unavailable for this task")
         if workspace_mode not in {None, "auto", "worktree", "copy", "in_place"}:
@@ -234,13 +254,13 @@ class ProfileApplication:
             raise DomainError("unknown_harness", "Requested Deep harness is not supported")
         if engine != "deep" and harness != "general":
             raise DomainError("unknown_harness", "Specialized harness requires Deep engine")
+        delegation_tools = {"delegate_task", "check_delegation", "merge_delegations"}
         if tools is None:
             tools = derive_grants(harness, extensions, mcp_tools)
-        delegation_tools = {"delegate_task", "check_delegation", "merge_delegations"}
+            if engine != "deep":
+                tools = tuple(name for name in tools if name not in delegation_tools)
         if engine != "deep" and set(tools) & delegation_tools:
             raise DomainError("tool_denied", "Delegation is available only in Deep sessions")
-        if harness in READ_ONLY_HARNESSES and set(tools) & MUTATING_TOOLS:
-            raise DomainError("tool_denied", "Research harness cannot receive mutating tools")
         if any(name not in TOOL_ARGUMENTS and not name.startswith("mcp__") for name in tools):
             raise DomainError("unknown_tool", "Requested tool is not supported")
         knowledge = await self.knowledge.snapshot()
@@ -265,15 +285,16 @@ class ProfileApplication:
             "model_id": model_id,
             "coding_task": (
                 {"mode": workspace_mode or "in_place", "verification_command": verification_command}
-                if workspace_mode or verification_command
-                or (harness == "coding" and not self.scope.server_mode)
+                if workspace_mode
+                or verification_command
+                or (coding_like and not self.scope.server_mode)
                 else None
             ),
         }
         return await self.store.create_session(
             principal="operator",
             request_id=request_id,
-            prompt=render_prompt(prompt, knowledge),
+            prompt=render_prompt_layered(prompt, knowledge),
             tools=frozen_tools,
             engine=engine,
             harness=harness,
@@ -359,8 +380,204 @@ class ProfileApplication:
         return await self.jobs.create(plan)
 
     @mutation
-    async def command_job(self, job_id, action, *, position=None, evidence=None):
-        return await self.jobs.command(job_id, action, position=position, evidence=evidence)
+    async def command_job(
+        self, job_id, action, *, position=None, evidence=None, force=False, reason=None
+    ):
+        return await self.jobs.command(
+            job_id, action, position=position, evidence=evidence, force=force, reason=reason
+        )
+
+    def _operator_claim(self, session_id):
+        return SimpleNamespace(
+            admission=SimpleNamespace(
+                id=f"operator:{uuid4()}", session_id=session_id, generation=0
+            ),
+            assertable=False,
+        )
+
+    async def _context_projector(self, session):
+        binding = await self.sessions.policies.get(session.id)
+        snapshot = (binding or {}).get("snapshot") or {}
+        projection = snapshot.get("context_projection") or {}
+        settings = projection.get("settings")
+        policy = (
+            ContextPolicy.from_settings(ContextSettings.model_validate(settings))
+            if isinstance(settings, dict)
+            else ContextPolicy.from_settings(self.context_settings)
+        )
+        model = SimpleNamespace(identity=dict(snapshot.get("model") or {}))
+        return (
+            ContextProjector(
+                self.store,
+                self.executions,
+                self.limits,
+                policy=policy,
+                model=model,
+                session=session,
+            ),
+            snapshot,
+        )
+
+    async def _require_idle(self, session_id):
+        status = await self.store.session_status(session_id, "operator")
+        busy = [
+            admission
+            for admission in status.get("active_admissions", [])
+            if admission.status in {"queued", "started", "waiting_approval", "job_paused"}
+        ]
+        if busy:
+            raise DomainError(
+                "execution_busy", "Finish or cancel active work before this context operation"
+            )
+        return status
+
+    async def context_view(self, session_id):
+        status = await self.store.session_status(session_id, "operator")
+        session = status["session"]
+        projector, snapshot = await self._context_projector(session)
+        snapshot_data = await projector.build_snapshot(self._operator_claim(session.id))
+        events = await self.store.event_history(session_id)
+        compacted = [event["payload"] for event in events if event["type"] == "context.compacted"]
+        prefixes = [event["payload"] for event in events if event["type"] == "context.prefix"]
+        handoffs = [event["payload"] for event in events if event["type"] == "run.handoff"]
+        last = compacted[-1] if compacted else {}
+        latest = status.get("latest_admission")
+        pending_handoff = (
+            handoffs[-1]
+            if handoffs and latest is not None and latest.status == "interrupted"
+            else None
+        )
+        hits = sum(1 for event in prefixes if event.get("hit"))
+        invalidations = [
+            event.get("invalidation") for event in prefixes if event.get("invalidation")
+        ]
+        return {
+            "policy_version": snapshot_data["policy_version"],
+            "revision": snapshot_data["revision"],
+            "level": snapshot_data["level"],
+            "summary": {
+                "text": snapshot_data["summary"],
+                "json": snapshot_data["summary_json"],
+            },
+            "tokens": {
+                "projected_total_tokens": last.get("tokens_after", 0),
+                "tokens_before": last.get("tokens_before", 0),
+                "estimated": last.get("estimated", True),
+                "level": last.get("level", snapshot_data["level"]),
+            },
+            "plan": {
+                "revision": snapshot_data["revision"],
+                "level": snapshot_data["level"],
+                "dropped_ids": snapshot_data["dropped_ids"],
+                "compactions": compacted[-20:],
+            },
+            "cache": {
+                "observations": len(prefixes),
+                "hits": hits,
+                "hit_rate": round(hits / len(prefixes), 4) if prefixes else 0.0,
+                "invalidations": invalidations[-20:],
+            },
+            "pending_handoff": pending_handoff,
+        }
+
+    async def compact_session(self, session_id, mode="soft"):
+        if mode not in {"soft", "reset"}:
+            raise DomainError("context_operation_invalid", "Compact mode must be soft or reset")
+        async with self.locks.setdefault(session_id, asyncio.Lock()):
+            status = await self._require_idle(session_id)
+            session = status["session"]
+            projector, snapshot = await self._context_projector(session)
+            tools = snapshot.get("tools") or tool_definitions(session.tools)
+            messages = await self.store.history(session_id)
+            await projector.commit_reset(
+                self._operator_claim(session_id),
+                None,
+                mode=mode,
+                prompt=session.prompt,
+                tools=tools,
+                messages=messages,
+            )
+        return await self.context_view(session_id)
+
+    async def continue_session(self, session_id, reason=None):
+        async with self.locks.setdefault(session_id, asyncio.Lock()):
+            status = await self._require_idle(session_id)
+            latest = status.get("latest_admission")
+            if latest is None or latest.status != "interrupted":
+                raise DomainError(
+                    "context_operation_invalid",
+                    "Only an interrupted session can be continued; no interrupted admission found",
+                )
+            if any(
+                effect.get("status") == "dispatched" for effect in status.get("active_effects", [])
+            ):
+                raise DomainError(
+                    "context_has_unknown_effects",
+                    "A dispatched effect is still awaiting reconciliation; resolve it first",
+                )
+            session = status["session"]
+            projector, snapshot = await self._context_projector(session)
+            tools = snapshot.get("tools") or tool_definitions(session.tools)
+            messages = await self.store.history(session_id)
+            from deep_harness.application.tasks import TaskService
+
+            tasks = TaskService(self.store, self.executions)
+            task = await tasks.get_for_session(session_id)
+            package = None
+            if task is not None:
+                package = await tasks.build_continuation(
+                    task["id"],
+                    reason=reason or "operator_continue",
+                    next_attempt=None,
+                    permission_mode=session.permission_mode,
+                )
+            await projector.commit_reset(
+                self._operator_claim(session_id),
+                package,
+                mode="reset",
+                prompt=session.prompt,
+                tools=tools,
+                messages=messages,
+                reason=reason or "operator_continue",
+            )
+        text = "Continue the interrupted work from the continuation package and task plan."
+        if reason:
+            text += f" Reason: {reason}"
+        admission = await self.store.admit(
+            session,
+            principal="operator",
+            submission_id=(
+                "continue:"
+                + fingerprint(
+                    {"session": session_id, "latest": latest.id, "reason": reason or ""}
+                )[:24]
+            ),
+            text=text,
+            metadata={"host_generated": True, "kind": "continuation"},
+        )
+        self.schedule(session.id)
+        return admission
+
+    async def task_view(self, session_id):
+        await self.store.get_session(session_id, "operator")
+        from deep_harness.application.tasks import TaskService
+
+        return await TaskService(self.store, self.executions).get_for_session(session_id)
+
+    @mutation
+    async def create_schedule(self, body):
+        return await self.schedules.create(body)
+
+    async def list_schedules(self):
+        return await self.schedules.list()
+
+    @mutation
+    async def update_schedule(self, schedule_id, body):
+        return await self.schedules.update(schedule_id, body)
+
+    @mutation
+    async def delete_schedule(self, schedule_id):
+        return await self.schedules.delete(schedule_id)
 
     def track(self, task: asyncio.Task):
         self.tasks.add(task)
@@ -396,7 +613,7 @@ class ProfileApplication:
             if kind == "coding"
             else {*READ_TOOLS, *(name for name in session.tools if name.startswith("mcp__"))}
         )
-        coding_research = session.harness == "coding" and kind == "research"
+        coding_research = is_coding_like(session.harness) and kind == "research"
         if coding_research:
             allowed = CODING_RESEARCH_TOOLS
         child_harness = "general" if coding_research else kind
@@ -410,7 +627,10 @@ class ProfileApplication:
         parent = await self.sessions.policies.get(session.id)
         coding_task = parent["snapshot"].get("coding_task") if parent else None
         snapshot = self.sessions.snapshot(
-            tools, engine="deep", harness=child_harness, mcp_catalog=mcp_bindings,
+            tools,
+            engine="deep",
+            harness=child_harness,
+            mcp_catalog=mcp_bindings,
             model_id=parent["snapshot"].get("model_id") if parent else None,
             coding_task={**coding_task, "owner": session.id} if coding_task else None,
         )
@@ -512,8 +732,17 @@ class ProfileApplication:
         workflow_step=None,
         execution_scope=None,
         coding_task=None,
+        binding=None,
     ):
         runtime_type = HarnessRuntime if session.engine == "deep" else StandardRuntime
+        snapshot = (binding or {}).get("snapshot") or {}
+        projection = snapshot.get("context_projection") or {}
+        frozen_settings = projection.get("settings")
+        context_settings = (
+            ContextSettings.model_validate(frozen_settings)
+            if isinstance(frozen_settings, dict)
+            else self.context_settings
+        )
         kwargs = dict(
             session=session,
             claim=claim,
@@ -528,6 +757,10 @@ class ProfileApplication:
             mcp_bindings=mcp_bindings,
             web_client=self.web,
             artifacts=self.artifacts,
+            context_settings=context_settings,
+            frozen_tools=snapshot.get("tools"),
+            stop_gate_settings=load_stop_gate_settings(),
+            job_id=job_id,
         )
         if self.executor is not None:
             kwargs["executor"] = self.executor
@@ -538,6 +771,7 @@ class ProfileApplication:
         if runtime_type is HarnessRuntime and coding_task and coding_task["verification_command"]:
             kwargs["verification_command"] = coding_task["verification_command"]
         if not (coding_task or {}).get("owner") and stage_limits is None:
+
             async def pause_requested():
                 return self.workspaces.paused(session.id)
 
@@ -548,6 +782,8 @@ class ProfileApplication:
         if self.models is not None:
             kwargs["model_lock"] = self.models.slots[model_id or self.models.default]
         instance = runtime_type(**kwargs)
+        if coding_task and coding_task.get("verification_command"):
+            instance.verification_command = coding_task["verification_command"]
         instance.gateway.set_hook_bus(self.hook_bus)
         instance.gateway.rewind_ledger = self.rewind_ledger
         return instance
@@ -601,30 +837,45 @@ class ProfileApplication:
                 return None
             if paused is not None:
                 claim = await self.executions.resume(
-                    paused, session.id, self.owner, job_paused=True,
+                    paused,
+                    session.id,
+                    self.owner,
+                    job_paused=True,
                 )
             elif ready:
                 pending = ready[0]
                 claim = await self.executions.resume(
-                    pending["admission_id"], session.id, self.owner,
+                    pending["admission_id"],
+                    session.id,
+                    self.owner,
                     expected_generation=pending["generation"],
                 )
             else:
                 claim = await self.executions.claim(
-                    session.id, self.owner, expected_admission=candidate.id,
+                    session.id,
+                    self.owner,
+                    expected_admission=candidate.id,
                 )
             if claim is not None:
                 return await self.execute(
-                    session, claim, resume=bool(ready) or paused is not None, task_scope=task_scope,
+                    session,
+                    claim,
+                    resume=bool(ready) or paused is not None,
+                    task_scope=task_scope,
                 )
 
     async def prepare_admission(self, admission, coding_task):
-        operation = asyncio.create_task(self.workspaces.prepare(
-            coding_task.get("owner", admission.session_id), coding_task["mode"],
-            progress=lambda phase, **detail: self.executions.workspace_phase(
-                admission, phase, **detail,
-            ),
-        ))
+        operation = asyncio.create_task(
+            self.workspaces.prepare(
+                coding_task.get("owner", admission.session_id),
+                coding_task["mode"],
+                progress=lambda phase, **detail: self.executions.workspace_phase(
+                    admission,
+                    phase,
+                    **detail,
+                ),
+            )
+        )
         self.preparing[admission.id] = operation
         try:
             return self.workspaces.scope_for(await operation)
@@ -635,8 +886,9 @@ class ProfileApplication:
         except Exception as exc:
             code = exc.code if isinstance(exc, DomainError) else "workspace_unknown"
             if code == "workspace_unknown":
-                logger.warning("Workspace preparation stopped for %s (%s)", admission.id,
-                               type(exc).__name__)
+                logger.warning(
+                    "Workspace preparation stopped for %s (%s)", admission.id, type(exc).__name__
+                )
             status = "unknown" if code == "workspace_unknown" else "interrupted"
             result = f"Workspace preparation stopped [{code}]"
             if await self.executions.finish_workspace_preflight(admission, status, result, code):
@@ -672,7 +924,8 @@ class ProfileApplication:
                     task_scope = task_scope or self.scope
                     if resume and coding_task and coding_task["mode"] != "in_place":
                         task = await finish_io(
-                            self.workspaces.open, coding_task.get("owner", session.id),
+                            self.workspaces.open,
+                            coding_task.get("owner", session.id),
                             coding_task["mode"],
                         )
                         task_scope = self.workspaces.scope_for(task)
@@ -686,14 +939,13 @@ class ProfileApplication:
                         workflow_step=stage["definition"].get("step") if stage else None,
                         execution_scope=task_scope,
                         coding_task=coding_task,
+                        binding=binding,
                     )
                     if session.engine == "deep":
                         runtime.deadline = clock() + remaining
-                        if binding and binding["snapshot"]["tools"] != runtime.tool_specs:
-                            runtime.legacy_tool_specs = binding["snapshot"]["tools"]
                     result = await runtime.run(resume=resume)
             except TimeoutError:
-                if not deadline.expired() or runtime is None or session.harness != "coding":
+                if not deadline.expired() or runtime is None or not is_coding_like(session.harness):
                     raise
                 result = await runtime.partial_coding_result("execution_wall_limit")
         except asyncio.CancelledError:
@@ -718,6 +970,11 @@ class ProfileApplication:
                 in {
                     "budget_exhausted",
                     "context_budget_exhausted",
+                    "context_integrity_failed",
+                    "context_conflict",
+                    "stop_gate_open_steps",
+                    "verification_failed",
+                    "stop_gate_rejected",
                     "harness_output",
                     "empty_model_response",
                     "ollama_response_error",
@@ -771,6 +1028,20 @@ class ProfileApplication:
             interactions=result.get("interactions", ()),
             elapsed=clock() - started,
         )
+        if stage is not None and result.get("status") == "interrupted" and result.get("handoff"):
+            try:
+                await self.jobs.ledger.update_attempt(
+                    stage["job_id"],
+                    stage["position"],
+                    stage["attempt"],
+                    status="handoff",
+                    continuation_reason=(result["handoff"] or {}).get(
+                        "reason", "budget_soft_boundary"
+                    ),
+                    ended_at=time.time(),
+                )
+            except Exception:
+                logger.warning("Could not record handoff attempt for %s", claim.admission.id)
         await self.delegations.settle_background(session.id, result["status"], result["result"])
         if self.artifacts is not None and result["status"] == "completed" and result["result"]:
             try:
@@ -826,9 +1097,7 @@ class ProfileApplication:
         if self.scope.server_mode and mode != "ask":
             raise DomainError("permission_mode", "The server uses explicit approval")
         if await self.jobs.ledger.owner(session_id) is not None:
-            raise DomainError(
-                "job_stage_managed", "Permissions are fixed for job stages"
-            )
+            raise DomainError("job_stage_managed", "Permissions are fixed for job stages")
         status = await self.store.session_status(session_id, "operator")
         if status["active_admissions"]:
             raise DomainError("permissions_busy", "Finish pending work before changing permissions")
@@ -863,13 +1132,17 @@ class ProfileApplication:
 
     @mutation
     async def development_processes(
-        self, session_id, *, start=None, stop=None,
+        self,
+        session_id,
+        *,
+        start=None,
+        stop=None,
     ):
         async with self.locks.setdefault(session_id, asyncio.Lock()):
             session = await self.store.get_session(session_id, "operator")
             binding = await self.sessions.policies.get(session.id)
             task = binding["snapshot"].get("coding_task") if binding else None
-            if session.harness != "coding" or not task or task.get("owner"):
+            if not is_coding_like(session.harness) or not task or task.get("owner"):
                 raise DomainError("process_denied", "This session does not own a task workspace")
             if self.scope.server_mode and (
                 not self.executor or task["mode"] != "copy" or "bash" not in session.tools
@@ -894,9 +1167,11 @@ class ProfileApplication:
             session = await self.store.get_session(session_id, "operator")
             binding = await self.sessions.policies.get(session.id)
             task = binding["snapshot"].get("coding_task") if binding else None
-            if not task or task["mode"] == "in_place" or not (
-                self.workspaces.home(session.id) / "workspace.json"
-            ).exists():
+            if (
+                not task
+                or task["mode"] == "in_place"
+                or not (self.workspaces.home(session.id) / "workspace.json").exists()
+            ):
                 raise DomainError("delivery_not_found", "This session has no isolated workspace")
             allow_discarded = action in {None, "undo", "reconcile"}
             workspace = await finish_io(
@@ -947,15 +1222,21 @@ class ProfileApplication:
             raise DomainError("delivery_denied", "Web packages are applied from a local project")
         store = BundleStore(self.scope.home / "imports")
         async with workspace_lease(self.scope.workspace):
-            bundle = await finish_io(store.save, raw) if raw is not None else await finish_io(
-                store.get, identifier
+            bundle = (
+                await finish_io(store.save, raw)
+                if raw is not None
+                else await finish_io(store.get, identifier)
             )
             delivery = ImportedDelivery(self.workspaces, store, bundle)
             if action is None:
                 return await finish_io(delivery.preview)
             try:
                 return await dispatch_delivery(
-                    self.saver, bundle["id"], delivery, action, bundle["manifest"]["revision"],
+                    self.saver,
+                    bundle["id"],
+                    delivery,
+                    action,
+                    bundle["manifest"]["revision"],
                 )
             except OSError as exc:
                 raise DomainError("delivery_conflict", "An imported path is inaccessible") from exc
@@ -1030,13 +1311,18 @@ class ProfileApplication:
         async with self.locks.setdefault(session_id, asyncio.Lock()):
             session = await self.store.get_session(session_id, "operator")
             admission = await self.store.get_admission(admission_id, session_id)
-            if session.harness != "coding" or admission.status != "interrupted" or not (
-                admission.result or ""
-            ).startswith((
-                "部分结果 [coding_finalization]",
-                "部分结果 [coding_finalization_timeout]",
-                "部分结果 [coding_finalization_tool_request]",
-            )):
+            if (
+                not is_coding_like(session.harness)
+                or admission.status != "interrupted"
+                or not (admission.result or "").startswith(
+                    (
+                        "部分结果 [coding_finalization]",
+                        "部分结果 [coding_finalization_timeout]",
+                        "部分结果 [coding_finalization_tool_request]",
+                        "部分结果 [budget_exhausted]",
+                    )
+                )
+            ):
                 raise DomainError("summary_retry_denied", "No safe summary-only retry is available")
             if await self.jobs.ledger.owner(session_id):
                 raise DomainError("summary_retry_denied", "Resume this input from the job controls")
@@ -1060,24 +1346,36 @@ class ProfileApplication:
             async with self.locks.setdefault(session.id, asyncio.Lock()):
                 async with self.run_slots or nullcontext():
                     runtime = self.runtime(
-                        session, claim, snapshot.get("mcp_bindings"),
-                        model_id=snapshot.get("model_id"), coding_task=snapshot.get("coding_task"),
+                        session,
+                        claim,
+                        snapshot.get("mcp_bindings"),
+                        model_id=snapshot.get("model_id"),
+                        coding_task=snapshot.get("coding_task"),
                     )
                     result = await runtime.retry_summary()
                 await self.executions.settle(
-                    claim, result["status"], result["result"], elapsed=clock() - started,
+                    claim,
+                    result["status"],
+                    result["result"],
+                    elapsed=clock() - started,
                 )
                 if result["status"] == "completed":
                     self.schedule(session.id)
         except asyncio.CancelledError:
             await self.executions.settle(
-                claim, "interrupted", claim.admission.result, elapsed=clock() - started,
+                claim,
+                "interrupted",
+                claim.admission.result,
+                elapsed=clock() - started,
             )
             raise
         except Exception as exc:
             logger.warning("Summary retry stopped [%s]", type(exc).__name__)
             await self.executions.settle(
-                claim, "interrupted", claim.admission.result, elapsed=clock() - started,
+                claim,
+                "interrupted",
+                claim.admission.result,
+                elapsed=clock() - started,
             )
         finally:
             self.active.pop(claim.admission.id, None)
@@ -1186,9 +1484,11 @@ class ProjectHost:
         executor=None,
         upload_limit=None,
         telemetry_settings=None,
+        context_settings=None,
     ):
         self.profiles = ProfileResolver(state_dir, workspace)
         self.telemetry_settings = telemetry_settings
+        self.context_settings = context_settings
         self.model_factory = model_factory or (lambda scope: DiagnosticModel())
         self.recover_queued = recover_queued
         self.execution_limits = execution_limits
@@ -1210,11 +1510,16 @@ class ProjectHost:
             if profile_id not in self.apps:
                 scope = replace(
                     self.profiles.resolve(profile_id),
-                    server_mode=self.server_mode, protected_paths=self.protected_paths,
-                    executor_revision=fingerprint({
-                        "image": self.executor.image_id,
-                        "settings": self.executor.settings.model_dump(),
-                    }) if self.executor is not None else None,
+                    server_mode=self.server_mode,
+                    protected_paths=self.protected_paths,
+                    executor_revision=fingerprint(
+                        {
+                            "image": self.executor.image_id,
+                            "settings": self.executor.settings.model_dump(),
+                        }
+                    )
+                    if self.executor is not None
+                    else None,
                 )
                 self.apps[profile_id] = await ProfileApplication(
                     scope,
@@ -1230,6 +1535,7 @@ class ProjectHost:
                     executor=self.executor,
                     upload_limit=self.upload_limit,
                     telemetry_settings=self.telemetry_settings,
+                    context_settings=self.context_settings,
                 ).start()
             return self.apps[profile_id]
 

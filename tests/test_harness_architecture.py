@@ -12,12 +12,13 @@ from deep_harness.application.capabilities import (
 )
 from deep_harness.application.config import ExecutionSettings
 from deep_harness.application.harness_spec import (
-    CONTEXT_POLICY,
     HARNESSES,
+    PUBLIC_HARNESSES,
     SPECS,
     spec_for,
 )
 from deep_harness.application.session_runtime import SessionRuntime
+from deep_harness.domain.context_policy import KERNEL_VERSION
 from deep_harness.domain.models import Harness, ProfileScope
 from deep_harness.runtime.agent import (
     response_format_for,
@@ -33,7 +34,8 @@ def test_harness_spec_is_the_single_source_of_truth():
     assert READ_ONLY_HARNESSES == frozenset(
         key for key in HARNESSES if spec_for(key).read_only
     )
-    assert CONTEXT_POLICY == "persisted-v2"
+    assert PUBLIC_HARNESSES == ("unified",)
+    assert KERNEL_VERSION == "kernel-v3"
     with pytest.raises(ValueError, match="Unknown harness"):
         spec_for("not-a-harness")
 
@@ -46,15 +48,17 @@ def test_harness_spec_is_frozen():
 
 def test_manifest_exposes_specs_and_context_policy_without_engine():
     data = manifest()
+    assert data["harnesses"] == list(PUBLIC_HARNESSES)
     assert data["harness_specs"] == {key: SPECS[key].as_dict() for key in HARNESSES}
-    assert data["context_policy"] == CONTEXT_POLICY
+    assert data["context_policy"] == KERNEL_VERSION
     assert "engine" not in data
     assert "engines" not in data
 
 
-def test_derive_grants_for_read_only_harness():
+def test_derive_grants_are_uniform_across_harnesses():
     assert derive_grants("research") == derive_grants("research", ())
-    assert not set(derive_grants("research")) & {"write", "edit", "bash"}
+    assert set(derive_grants("research")) == set(derive_grants("unified"))
+    assert {"write", "edit", "bash"} <= set(derive_grants("research"))
 
 
 def test_agent_builders_follow_the_harness_spec():
@@ -77,5 +81,8 @@ def test_context_projection_key_is_unified_across_tiers():
     runtime = SessionRuntime(object(), scope, _Model(), ExecutionSettings())
     standard = runtime.snapshot(("read",), engine="standard")
     deep = runtime.snapshot(("read",), engine="deep")
-    assert standard["context_projection"] == CONTEXT_POLICY
-    assert deep["context_projection"] == CONTEXT_POLICY
+    assert standard["version"] == 5
+    assert deep["version"] == 5
+    assert standard["context_projection"]["version"] == KERNEL_VERSION
+    assert deep["context_projection"]["version"] == KERNEL_VERSION
+    assert standard["context_projection"]["settings"] == deep["context_projection"]["settings"]

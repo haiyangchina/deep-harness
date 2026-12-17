@@ -49,20 +49,6 @@ class ExecutionSettings(BaseModel):
         ge=number("execution.max_run_tokens_min"),
         le=number("execution.max_run_tokens_max"),
     )
-    # A single `read` page can return OUTPUT_CHARS (24_000) characters. Leave room for
-    # several such pages plus prompt, tool schemas and summary instead of letting one
-    # full-page read consume the entire budget. The provider byte budget from
-    # context_window_tokens remains the effective cap for small windows.
-    max_context_characters: int = Field(
-        default=number("execution.max_context_characters"),
-        ge=number("execution.max_context_characters_min"),
-        le=number("execution.max_context_characters_max"),
-    )
-    summary_characters: int = Field(
-        default=number("execution.summary_characters"),
-        ge=number("execution.summary_characters_min"),
-        le=number("execution.summary_characters_max"),
-    )
     wall_seconds: float = Field(
         default=number("execution.wall_seconds"), ge=1, le=number("execution.wall_seconds_max")
     )
@@ -75,13 +61,195 @@ class ExecutionSettings(BaseModel):
         le=number("execution.tool_execution_timeout_seconds_max"),
     )
 
+
+class ContextSettings(BaseModel):
+    """Frozen context-window policy for a session (kernel-v3)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    token_budget_ratio: float = Field(
+        default=number("context.token_budget_ratio"),
+        ge=number("context.token_budget_ratio_min"),
+        le=number("context.token_budget_ratio_max"),
+    )
+    soft_ratio: float = Field(
+        default=number("context.soft_ratio"),
+        ge=number("context.soft_ratio_min"),
+        le=number("context.soft_ratio_max"),
+    )
+    compact_ratio: float = Field(
+        default=number("context.compact_ratio"),
+        ge=number("context.compact_ratio_min"),
+        le=number("context.compact_ratio_max"),
+    )
+    keep_recent_turns: int = Field(
+        default=number("context.keep_recent_turns"),
+        ge=number("context.keep_recent_turns_min"),
+        le=number("context.keep_recent_turns_max"),
+    )
+    keep_recent_tool_outputs: int = Field(
+        default=number("context.keep_recent_tool_outputs"),
+        ge=number("context.keep_recent_tool_outputs_min"),
+        le=number("context.keep_recent_tool_outputs_max"),
+    )
+    skeleton_head_chars: int = Field(
+        default=number("context.skeleton_head_chars"),
+        ge=number("context.skeleton_head_chars_min"),
+        le=number("context.skeleton_head_chars_max"),
+    )
+    skeleton_tail_chars: int = Field(
+        default=number("context.skeleton_tail_chars"),
+        ge=number("context.skeleton_tail_chars_min"),
+        le=number("context.skeleton_tail_chars_max"),
+    )
+    summary_max_tokens: int = Field(
+        default=number("context.summary_max_tokens"),
+        ge=number("context.summary_max_tokens_min"),
+        le=number("context.summary_max_tokens_max"),
+    )
+    summary_mode: Literal["extractive", "hybrid"] = "extractive"
+    summary_model_calls_per_compaction: int = Field(
+        default=number("context.summary_model_calls_per_compaction"),
+        ge=0,
+        le=number("context.summary_model_calls_per_compaction_max"),
+    )
+    summary_max_tokens_per_run: int = Field(
+        default=number("context.summary_max_tokens_per_run"),
+        ge=0,
+        le=number("context.summary_max_tokens_per_run_max"),
+    )
+    pinned_facts_max_tokens: int = Field(
+        default=number("context.pinned_facts_max_tokens"),
+        ge=number("context.pinned_facts_max_tokens_min"),
+        le=number("context.pinned_facts_max_tokens_max"),
+    )
+    estimated_safety_margin: float = Field(
+        default=number("context.estimated_safety_margin"),
+        ge=number("context.estimated_safety_margin_min"),
+        le=number("context.estimated_safety_margin_max"),
+    )
+    max_context_characters: int = Field(
+        default=number("context.max_context_characters"),
+        ge=number("context.max_context_characters_min"),
+        le=number("context.max_context_characters_max"),
+    )
+    max_snippet_lines: int = Field(
+        default=number("context.max_snippet_lines"),
+        ge=number("context.max_snippet_lines_min"),
+        le=number("context.max_snippet_lines_max"),
+    )
+
     @model_validator(mode="after")
-    def context_reserve(self):
-        reserve = number("execution.min_context_reserve_chars")
-        if self.max_context_characters - self.summary_characters < reserve:
-            raise ValueError(
-                f"Context budget must leave at least {reserve} characters after summary"
-            )
+    def ratios_ordered(self):
+        if not self.soft_ratio < self.compact_ratio <= 1.0:
+            raise ValueError("context.soft_ratio must be below compact_ratio")
+        if self.max_snippet_lines < 1:
+            raise ValueError("context.max_snippet_lines must be positive")
+        return self
+
+
+class ContinuationSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    enabled: bool = True
+    handoff_ratio: float = Field(
+        default=number("continuation.handoff_ratio"),
+        ge=number("continuation.handoff_ratio_min"),
+        le=number("continuation.handoff_ratio_max"),
+    )
+    max_attempts_per_stage: int = Field(
+        default=number("continuation.max_attempts_per_stage"),
+        ge=number("continuation.max_attempts_per_stage_min"),
+        le=number("continuation.max_attempts_per_stage_max"),
+    )
+    max_same_failure: int = Field(
+        default=number("continuation.max_same_failure"),
+        ge=number("continuation.max_same_failure_min"),
+        le=number("continuation.max_same_failure_max"),
+    )
+    min_attempt_model_calls: int = Field(
+        default=number("continuation.min_attempt_model_calls"), ge=1
+    )
+    min_attempt_tool_calls: int = Field(
+        default=number("continuation.min_attempt_tool_calls"), ge=0
+    )
+    min_attempt_run_tokens: int = Field(
+        default=number("continuation.min_attempt_run_tokens"), ge=0
+    )
+    package_max_tokens: int = Field(
+        default=number("continuation.package_max_tokens"),
+        ge=number("continuation.package_max_tokens_min"),
+        le=number("continuation.package_max_tokens_max"),
+    )
+    package_max_chars: int = Field(default=number("continuation.package_max_chars"), ge=200)
+    interactive_auto_continue: bool = False
+
+
+class StopGateSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    enabled: bool = True
+    max_rejections: int = Field(
+        default=number("stop_gate.max_rejections"),
+        ge=number("stop_gate.max_rejections_min"),
+        le=number("stop_gate.max_rejections_max"),
+    )
+    require_open_steps_closed: bool = True
+    require_verification: bool = True
+    feedback_max_chars: int = Field(
+        default=number("stop_gate.feedback_max_chars"),
+        ge=number("stop_gate.feedback_max_chars_min"),
+        le=number("stop_gate.feedback_max_chars_max"),
+    )
+
+
+class WorkspaceIndexSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    enabled: bool = True
+    max_files: int = Field(
+        default=number("workspace_index.max_files"),
+        ge=number("workspace_index.max_files_min"),
+        le=number("workspace_index.max_files_max"),
+    )
+    max_file_bytes: int = Field(
+        default=number("workspace_index.max_file_bytes"),
+        ge=number("workspace_index.max_file_bytes_min"),
+        le=number("workspace_index.max_file_bytes_max"),
+    )
+    max_total_bytes: int = Field(
+        default=number("workspace_index.max_total_bytes"),
+        ge=number("workspace_index.max_total_bytes_min"),
+        le=number("workspace_index.max_total_bytes_max"),
+    )
+    batch_files: int = Field(
+        default=number("workspace_index.batch_files"),
+        ge=number("workspace_index.batch_files_min"),
+        le=number("workspace_index.batch_files_max"),
+    )
+    refresh_debounce_seconds: float = Field(
+        default=number("workspace_index.refresh_debounce_seconds"), ge=0
+    )
+    manifest_ttl_seconds: float = Field(
+        default=number("workspace_index.manifest_ttl_seconds"), ge=0
+    )
+    max_refs_per_file: int = Field(
+        default=number("workspace_index.max_refs_per_file"),
+        ge=number("workspace_index.max_refs_per_file_min"),
+        le=number("workspace_index.max_refs_per_file_max"),
+    )
+    context_pack_default_tokens: int = Field(
+        default=number("workspace_index.context_pack_default_tokens"), ge=300
+    )
+    context_pack_max_tokens: int = Field(
+        default=number("workspace_index.context_pack_max_tokens"), ge=300
+    )
+    context_pack_context_lines: int = Field(
+        default=number("workspace_index.context_pack_context_lines"),
+        ge=number("workspace_index.context_pack_context_lines_min"),
+        le=number("workspace_index.context_pack_context_lines_max"),
+    )
+
+    @model_validator(mode="after")
+    def pack_bounds(self):
+        if self.context_pack_default_tokens > self.context_pack_max_tokens:
+            raise ValueError("context_pack_default_tokens must not exceed context_pack_max_tokens")
         return self
 
 
@@ -116,6 +284,26 @@ def _operator_section(path, section, model):
 
 def load_execution_settings(path: Path | None = None) -> ExecutionSettings:
     return ExecutionSettings.model_validate(_operator_section(path, "execution", ExecutionSettings))
+
+
+def load_context_settings(path: Path | None = None) -> ContextSettings:
+    return ContextSettings.model_validate(_operator_section(path, "context", ContextSettings))
+
+
+def load_continuation_settings(path: Path | None = None) -> ContinuationSettings:
+    return ContinuationSettings.model_validate(
+        _operator_section(path, "continuation", ContinuationSettings)
+    )
+
+
+def load_stop_gate_settings(path: Path | None = None) -> StopGateSettings:
+    return StopGateSettings.model_validate(_operator_section(path, "stop_gate", StopGateSettings))
+
+
+def load_workspace_index_settings(path: Path | None = None) -> WorkspaceIndexSettings:
+    return WorkspaceIndexSettings.model_validate(
+        _operator_section(path, "workspace_index", WorkspaceIndexSettings)
+    )
 
 
 def load_model_settings(path: Path | None = None, **overrides) -> ModelSettings:

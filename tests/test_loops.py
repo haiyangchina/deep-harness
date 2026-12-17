@@ -5,6 +5,7 @@ from deep_harness.runtime.loops import (
     path_oscillation,
     read_saturation,
     repeated_batch,
+    repeated_read,
 )
 
 
@@ -51,6 +52,56 @@ def test_read_saturation_counts_distinct_paths():
     ]
     signal = read_saturation(messages, threshold=12)
     assert signal is not None and signal.kind == "read_saturation"
+
+
+def test_repeated_read_detects_same_path_with_different_ranges():
+    messages = [
+        {"role": "user", "content": "检查项目失败原因，给出修改方案"},
+        *[
+            {"role": "assistant", "tool_calls": [
+                _call("read", {"path": "ARCHITECTURE.md", "offset": i * 100, "limit": 100})
+            ]}
+            for i in range(5)
+        ],
+    ]
+    signal = repeated_read(messages, threshold=5)
+    assert signal is not None and signal.kind == "repeated_read"
+    assert repeated_read(messages, threshold=6) is None
+
+
+def test_repeated_read_resets_on_write():
+    messages = [
+        {"role": "user", "content": "q"},
+        *[
+            item
+            for i in range(4)
+            for item in (
+                {"role": "assistant", "tool_calls": [_call("read", {"path": "a.py"})]},
+                {"role": "assistant", "tool_calls": [
+                    _call("edit", {"path": "a.py", "old_text": "x", "new_text": "y"})
+                ]},
+            )
+        ],
+        *[
+            {"role": "assistant", "tool_calls": [_call("read", {"path": "a.py"})]}
+            for _ in range(4)
+        ],
+    ]
+    assert repeated_read(messages, threshold=5) is None
+
+
+def test_detect_loops_includes_repeated_read():
+    messages = [
+        {"role": "user", "content": "q"},
+        *[
+            {"role": "assistant", "tool_calls": [
+                _call("read", {"path": "doc.md", "offset": i})
+            ]}
+            for i in range(5)
+        ],
+    ]
+    signal = detect_loops(messages, repeated_read_threshold=5)
+    assert signal is not None and signal.kind == "repeated_read"
 
 
 def test_detect_loops_priority_order():

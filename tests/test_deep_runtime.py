@@ -296,12 +296,13 @@ async def test_coding_harness_coordinates_two_readonly_specialists(tmp_path):
                 "frozen",
                 ("read", "delegate_task"),
                 engine="deep",
-                harness="research",
+                harness="general",
             )
-        with pytest.raises(DomainError, match="Research harness cannot"):
-            await app.create_session(
-                "invalid", "frozen", ("write",), engine="deep", harness="research"
-            )
+        # Legacy research names normalize to unified and keep the full tool set.
+        legacy = await app.create_session(
+            "legacy", "frozen", ("write",), engine="deep", harness="research"
+        )
+        assert legacy.harness == "unified" and legacy.tools == ("write",)
     finally:
         await host.close()
 
@@ -349,18 +350,19 @@ async def test_coding_specialist_write_waits_for_approval_and_survives_restart(t
         await host.close()
 
 
-async def test_specialized_harness_requires_structured_result(tmp_path):
+async def test_unified_harness_keeps_readable_markdown_answer(tmp_path):
+    """The unified tier uses tolerant report parsing; readable text is preserved."""
     host = ProjectHost(tmp_path / "state", tmp_path, lambda scope: LangChainModel(DeepTestModel()))
     try:
         app = await host.application("deep")
-        session = await app.create_session(
-            "create", "frozen", (), engine="deep", harness="research"
-        )
+        session = await app.create_session("create", "frozen", (), engine="deep", harness="unified")
         admission = await app.submit(session.id, "send", "research")
         await app.wait_idle()
         result = await app.store.get_admission(admission.id, session.id)
-        assert result.status == "interrupted"
-        assert "harness_output" in result.result
+        assert result.status == "completed"
+        report = json.loads(result.result)
+        assert report["summary"]
+        assert isinstance(report["evidence"], list)
     finally:
         await host.close()
 

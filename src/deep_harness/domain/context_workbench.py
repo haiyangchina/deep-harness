@@ -82,30 +82,144 @@ class ContinuationPackage:
     permission_mode: str = "ask"
     budget_snapshot: dict[str, int] = field(default_factory=dict)
     next_step: str = ""
+    summary: dict | None = None
+    files_read: tuple[object, ...] = ()
+    files_changed: tuple[object, ...] = ()
+    commands: tuple[object, ...] = ()
+    facts_digest: str = ""
+
+    def _sections(self) -> list[tuple[str, str]]:
+        """(label, rendered text) ordered from highest to lowest priority."""
+
+        def lines(title, items):
+            rows = [f"- {item}" for item in items]
+            return f"{title}:\n" + "\n".join(rows) if rows else ""
+
+        sections: list[tuple[str, str]] = []
+        if self.goal:
+            sections.append(("goal", f"Goal: {self.goal}"))
+        if self.acceptance:
+            sections.append(("acceptance", lines("Acceptance criteria", self.acceptance)))
+        if self.next_step:
+            sections.append(("next_step", f"Next step: {self.next_step}"))
+        blockers = [*self.blockers, *[str(item) for item in self.facts.get("open_questions", [])]]
+        if blockers:
+            sections.append(("blockers", lines("Blockers", blockers)))
+        if self.plan:
+            sections.append(("plan", lines("Plan", self.plan)))
+        if self.files_changed:
+            rendered = []
+            for row in self.files_changed[:32]:
+                if isinstance(row, dict):
+                    sha = f" sha:{str(row.get('sha256_prefix') or row.get('sha256') or '')[:12]}"
+                    effect = f" effect:{row['effect_id']}" if row.get("effect_id") else ""
+                    rendered.append(f"{row.get('path')}{sha} [{row.get('mode', 'write')}{effect}]")
+                else:
+                    rendered.append(str(row))
+            sections.append(("files_changed", lines("Files changed", rendered)))
+        if self.commands:
+            rendered = []
+            for row in self.commands[-16:]:
+                if isinstance(row, dict):
+                    rendered.append(
+                        f"{row.get('command', '')} -> exit {row.get('exit_code')}"
+                        f" ({row.get('purpose', 'general')})"
+                    )
+                else:
+                    rendered.append(str(row))
+            sections.append(("commands", lines("Commands and verification", rendered)))
+        if self.files_read:
+            rendered = []
+            for row in self.files_read[:32]:
+                if isinstance(row, dict):
+                    ranges = ", ".join(
+                        f"{start}-{end}" for start, end in (row.get("ranges") or [])[:4]
+                    )
+                    sha = str(row.get("sha256_prefix") or "")[:12]
+                    rendered.append(
+                        f"{row.get('path')}{' (' + ranges + ')' if ranges else ''}"
+                        f"{' sha:' + sha if sha else ''}"
+                    )
+                else:
+                    rendered.append(str(row))
+            sections.append(("files_read", lines("Files already read", rendered)))
+        if self.facts:
+            rendered = [
+                f"{key}: {value}"
+                for key, value in sorted(self.facts.items())
+                if key != "open_questions"
+            ]
+            if rendered:
+                sections.append(
+                    ("facts", "Structured facts:\n" + "\n".join(f"- {r}" for r in rendered))
+                )
+        if self.artifacts:
+            sections.append(("artifacts", lines("Artifacts", self.artifacts)))
+        if self.async_tasks:
+            sections.append(("async_tasks", lines("Active async tasks", self.async_tasks)))
+        approvals = [
+            *self.approvals,
+            *[
+                f"{row.get('interaction_id', '')} {row.get('decision', '')} {row.get('tool', '')}"
+                for row in (self.summary or {}).get("approvals", [])
+            ],
+        ]
+        if approvals:
+            sections.append(("approvals", lines("Approvals", approvals)))
+        if self.budget_snapshot:
+            rows = [f"{key}: {value}" for key, value in sorted(self.budget_snapshot.items())]
+            sections.append(
+                ("budget", "Budget snapshot:\n" + "\n".join(f"- {row}" for row in rows))
+            )
+        sections.append(("permission", f"Permission mode: {self.permission_mode}"))
+        return sections
 
     def render(self) -> str:
-        def lines(title, items):
-            if not items:
-                return []
-            return [f"{title}:", *[f"- {item}" for item in items]]
+        return "\n".join(text for _, text in self._sections() if text)
 
-        parts = [f"Goal: {self.goal}"]
-        parts += lines("Acceptance criteria", self.acceptance)
-        parts += lines("Plan", self.plan)
-        parts += lines("Blockers", self.blockers)
-        parts += lines("Artifacts", self.artifacts)
-        parts += lines("Active async tasks", self.async_tasks)
-        parts += lines("Pending approvals", self.approvals)
-        if self.facts:
-            parts.append("Structured facts:")
-            parts += [f"- {key}: {value}" for key, value in sorted(self.facts.items())]
-        parts.append(f"Permission mode: {self.permission_mode}")
-        if self.budget_snapshot:
-            parts.append("Budget snapshot:")
-            parts += [f"- {key}: {value}" for key, value in sorted(self.budget_snapshot.items())]
-        if self.next_step:
-            parts.append(f"Next step: {self.next_step}")
-        return "\n".join(parts)
+    def render_bounded(self, token_budget: int, *, count_text=None) -> str:
+        """Render highest-priority sections first until the token budget is spent."""
+        if token_budget <= 0:
+            return ""
+        counter = count_text or (lambda text: len(text) // 3 + 1)
+        kept: list[str] = []
+        omitted: list[str] = []
+        used = 0
+        for label, text in self._sections():
+            cost = int(counter(text)) + 1
+            if used + cost <= token_budget:
+                kept.append(text)
+                used += cost
+            elif label not in {"goal", "acceptance"}:
+                omitted.append(label)
+            elif not kept:
+                # A goal that alone exceeds the budget is clipped explicitly.
+                clipped = text[: max(1, token_budget * 3)]
+                kept.append(clipped + "\n[goal clipped to fit continuation budget]")
+                used = token_budget
+        if omitted:
+            kept.append("[omitted for budget: " + ", ".join(omitted) + "]")
+        return "\n".join(kept)
+
+    def as_dict(self) -> dict:
+        return {
+            "goal": self.goal,
+            "acceptance": list(self.acceptance),
+            "plan": list(self.plan),
+            "blockers": list(self.blockers),
+            "facts": dict(self.facts),
+            "artifacts": list(self.artifacts),
+            "async_tasks": list(self.async_tasks),
+            "approvals": list(self.approvals),
+            "permission_mode": self.permission_mode,
+            "budget_snapshot": dict(self.budget_snapshot),
+            "next_step": self.next_step,
+            "summary": self.summary,
+            "files_read": list(self.files_read),
+            "files_changed": list(self.files_changed),
+            "commands": list(self.commands),
+            "facts_digest": self.facts_digest,
+        }
 
 
 @dataclass(frozen=True)
@@ -140,20 +254,21 @@ def check_integrity(
 
 
 def budget_from_limits(limits, prompt_chars: int, tools_chars: int, summary_chars: int):
-    """Build a budget table from existing execution limits.
+    """Build a character budget table from context limits when available.
 
-    Reuses the same fixed-cost accounting as the projector so the displayed
-    budget and the enforced budget cannot drift apart.
+    Character accounting is only a defensive ceiling in the token-based
+    kernel (``context.max_context_characters == 0`` disables it). Callers that
+    still display a budget table get an honest unlimited placeholder when the
+    character ceiling is disabled.
     """
-    from deep_harness.server_config import number
-
-    overhead = number("execution.prompt_overhead_chars")
-    fixed = prompt_chars + tools_chars + int(overhead)
-    available = max(0, int(limits.max_context_characters) - fixed - int(summary_chars))
+    max_chars = int(getattr(limits, "max_context_characters", 0) or 0)
+    fixed = prompt_chars + tools_chars
+    available = max(0, max_chars - fixed - int(summary_chars)) if max_chars > 0 else 0
+    summary_limit = max(1, max_chars) if max_chars > 0 else 1
     return ContextBudget(
         blocks=(
-            BudgetBlock("fixed", max(1, fixed), fixed),
-            BudgetBlock("summary", max(1, int(limits.summary_characters)), int(summary_chars)),
-            BudgetBlock("session", max(1, available), 0),
+            BudgetBlock("fixed", max(1, max_chars) if max_chars > 0 else 1, fixed),
+            BudgetBlock("summary", summary_limit, int(summary_chars)),
+            BudgetBlock("session", max(1, available) if max_chars > 0 else 1, 0),
         )
     )

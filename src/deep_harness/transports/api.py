@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from deep_harness.application.capabilities import manifest
+from deep_harness.application.harness_spec import normalize_harness
 from deep_harness.application.jobs import CreateJob, JobBudget
 from deep_harness.application.workspace import PROJECT_PROMPT
 from deep_harness.domain.images import MAX_IMAGES
@@ -21,7 +22,15 @@ from deep_harness.domain.plan import PLAN_MODE_READ_TOOLS, Plan, PlanStep, is_pl
 from deep_harness.runtime.inference import usage_totals
 from deep_harness.server_config import number
 from deep_harness.transports.events import stream_events
-from deep_harness.transports.http import JobCommand, RequestModel, create_http_app
+from deep_harness.transports.http import (
+    CompactBody,
+    ContinueBody,
+    JobCommand,
+    RequestModel,
+    ScheduleBody,
+    SchedulePatch,
+    create_http_app,
+)
 from deep_harness.transports.operations import operations_router
 from deep_harness.transports.web import workspace_router
 
@@ -30,7 +39,7 @@ class CreateSession(RequestModel):
     request_id: str = Field(min_length=1, max_length=number("api.request_id_max_length"))
     prompt: str = Field(default=PROJECT_PROMPT, max_length=number("api.prompt_max_length"))
     tools: tuple[str, ...] | None = None
-    harness: Harness = "general"
+    harness: Harness = "unified"
     permission_mode: Literal["ask", "auto", "full"] | None = None
     extensions: tuple[str, ...] = ()
     mcp_tools: tuple[str, ...] = ()
@@ -81,12 +90,26 @@ class ForkSession(RequestModel):
 
 
 async def create_local_session(service, body):
+    harness = normalize_harness(body.harness)
+    # An omitted harness on an offline/diagnostic host keeps the Standard path.
+    # Explicit tier requests are honored and normalized by the backend.
+    if "harness" not in body.model_fields_set and harness != "general":
+        models = getattr(service.sessions, "models", None)
+        if models is None:
+            model = getattr(service.sessions, "model", None)
+            if not hasattr(model, "model"):
+                harness = "general"
+        elif (
+            not hasattr(models.get(body.model_id), "model")
+            or "tool_calls" not in models.capabilities(body.model_id)
+        ):
+            harness = "general"
     return await service.create_session(
         body.request_id,
         body.prompt,
         body.tools,
-        engine="deep" if body.harness != "general" else "standard",
-        harness=body.harness,
+        engine="deep" if harness != "general" else "standard",
+        harness=harness,
         permission_mode=body.permission_mode or "ask",
         extensions=body.extensions,
         mcp_tools=body.mcp_tools,
@@ -191,7 +214,12 @@ def create_api(host, token: str, *, workspace_id=None) -> FastAPI:
     async def command_job(profile_id: str, job_id: str, body: JobCommand):
         service = await host.application(profile_id)
         return await service.command_job(
-            job_id, body.action, position=body.position, evidence=body.evidence
+            job_id,
+            body.action,
+            position=body.position,
+            evidence=body.evidence,
+            force=body.force,
+            reason=body.reason,
         )
 
     @app.get("/profiles/{profile_id}/capabilities", dependencies=[Depends(authenticate)])
@@ -552,5 +580,66 @@ def create_api(host, token: str, *, workspace_id=None) -> FastAPI:
             body.decision,
         )
         return {"admission_id": admission_id}
+
+    @app.get(
+        "/profiles/{profile_id}/sessions/{session_id}/context",
+        dependencies=[Depends(authenticate)],
+    )
+    async def context(profile_id: str, session_id: str):
+        service = await host.application(profile_id)
+        return await service.context_view(session_id)
+
+    @app.post(
+        "/profiles/{profile_id}/sessions/{session_id}/compact",
+        dependencies=[Depends(authenticate)],
+    )
+    async def compact(profile_id: str, session_id: str, body: CompactBody):
+        service = await host.application(profile_id)
+        return await service.compact_session(session_id, body.mode)
+
+    @app.post(
+        "/profiles/{profile_id}/sessions/{session_id}/continue",
+        status_code=202,
+        dependencies=[Depends(authenticate)],
+    )
+    async def continue_session(profile_id: str, session_id: str, body: ContinueBody):
+        service = await host.application(profile_id)
+        return asdict(await service.continue_session(session_id, body.reason))
+
+    @app.get(
+        "/profiles/{profile_id}/sessions/{session_id}/task",
+        dependencies=[Depends(authenticate)],
+    )
+    async def task(profile_id: str, session_id: str):
+        service = await host.application(profile_id)
+        return await service.task_view(session_id)
+
+    @app.get("/profiles/{profile_id}/schedules", dependencies=[Depends(authenticate)])
+    async def list_schedules(profile_id: str):
+        service = await host.application(profile_id)
+        return await service.list_schedules()
+
+    @app.post("/profiles/{profile_id}/schedules", dependencies=[Depends(authenticate)])
+    async def create_schedule(profile_id: str, body: ScheduleBody):
+        service = await host.application(profile_id)
+        return await service.create_schedule(body.model_dump())
+
+    @app.patch(
+        "/profiles/{profile_id}/schedules/{schedule_id}",
+        dependencies=[Depends(authenticate)],
+    )
+    async def update_schedule(profile_id: str, schedule_id: str, body: SchedulePatch):
+        service = await host.application(profile_id)
+        return await service.update_schedule(
+            schedule_id, body.model_dump(exclude_unset=True)
+        )
+
+    @app.delete(
+        "/profiles/{profile_id}/schedules/{schedule_id}",
+        dependencies=[Depends(authenticate)],
+    )
+    async def delete_schedule(profile_id: str, schedule_id: str):
+        service = await host.application(profile_id)
+        return await service.delete_schedule(schedule_id)
 
     return app

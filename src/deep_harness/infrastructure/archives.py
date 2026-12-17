@@ -50,6 +50,10 @@ def create_archive(scope, destination):
             files[name] = staging / name
         for path in scope.home.rglob("*"):
             relative = path.relative_to(scope.home)
+            # Rebuildable caches never enter a profile archive: the workspace
+            # index and its repo-map cache are reconstructed on demand.
+            if relative.parts and relative.parts[0] in {"backups", "index"}:
+                continue
             if (
                 len(relative.parts) >= 3 and relative.parts[0] == "coding-tasks"
                 and relative.parts[2] == "tree"
@@ -57,7 +61,7 @@ def create_archive(scope, destination):
                 continue
             if path.is_symlink():
                 raise DomainError("archive_symlink", "Profile archives refuse symbolic links")
-            if not path.is_file() or relative.parts[0] == "backups":
+            if not path.is_file():
                 continue
             if (
                 path.name == "owner.lock"

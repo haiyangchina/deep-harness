@@ -40,8 +40,6 @@ ALLOWED_KEYS = frozenset(
         "execution.max_model_calls",
         "execution.max_tool_calls",
         "execution.max_run_tokens",
-        "execution.max_context_characters",
-        "execution.summary_characters",
         "execution.tool_execution_timeout_seconds",
         "execution.wall_seconds",
     }
@@ -137,7 +135,7 @@ _PATTERN_TO_KEY = {
     "tool_timeout": "execution.tool_execution_timeout_seconds",
     "tool_failure": "execution.max_tool_calls",
     "budget_pressure": "execution.max_model_calls",
-    "context_pressure": "execution.max_context_characters",
+    "context_pressure": "execution.max_run_tokens",
 }
 
 _PATTERN_RATIONALE = {
