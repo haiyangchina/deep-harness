@@ -5,8 +5,10 @@ import re
 import tomllib
 from pathlib import PurePath
 
-COMMANDS = {"bash"}
-FILE_MUTATIONS = {"edit", "write", "apply_patch", "merge_delegations"}
+from deep_harness.domain.shell_contract import TERMINAL_TOOL
+
+COMMANDS = {TERMINAL_TOOL}
+FILE_MUTATIONS = {"edit", "write", "write_output", "apply_patch", "merge_delegations"}
 
 
 def coding_evidence(messages):
@@ -154,18 +156,3 @@ def project_facts(messages):
             if fact not in facts:
                 facts.append(fact)
     return facts[:8]
-
-
-def is_observed_reference(source, reads):
-    source = source.strip().replace(chr(92), "/").removeprefix("./")
-    match = re.search(r"(?::|#L)([0-9]+)(?:[-:](?:L)?([0-9]+))?$", source)
-    path = source[:match.start()] if match else source
-    candidates = [row for row in reads if row["path"] == path]
-    if not match:
-        return bool(candidates)
-    start = int(match.group(1))
-    end = int(match.group(2) or start)
-    return any(
-        (row["first_line"] or 1) <= start <= end <= (row["last_line"] or 0)
-        for row in candidates
-    )

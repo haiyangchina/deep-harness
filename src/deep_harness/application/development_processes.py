@@ -8,7 +8,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from deep_harness.application.atomic_files import atomic_write
-from deep_harness.application.shell import BashArgs, bash, shell_command
+from deep_harness.application.shell import TerminalArgs, run_terminal, shell_command
 from deep_harness.domain.identity import fingerprint
 from deep_harness.domain.models import DomainError
 
@@ -51,7 +51,7 @@ class DevelopmentProcesses:
 
         # This operator-only endpoint has its own lifetime bound.
         try:
-            args = BashArgs(command=command, cwd=cwd)
+            args = TerminalArgs(command=command, cwd=cwd)
         except ValidationError as exc:
             raise DomainError(
                 "process_argument", "Invalid development command or directory"
@@ -97,7 +97,7 @@ class DevelopmentProcesses:
 
         try:
             if executor is None:
-                result = await bash(
+                result = await run_terminal(
                     args, resolve, on_output=output, live=True, git_ceiling=root.parent
                 )
             else:

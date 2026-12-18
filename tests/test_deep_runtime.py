@@ -87,21 +87,7 @@ class CollaboratingModel(DeepTestModel):
         user = next(message.content for message in messages if message.type == "human")
         if user == "coordinate":
             if any(message.type == "tool" for message in messages):
-                findings = [message.content for message in messages if message.type == "tool"]
-                answer = AIMessage(
-                    content=json.dumps(
-                        {
-                            "summary": "Coordinated both specialists",
-                            "evidence": [
-                                {"source": "a.txt", "observation": findings[0]},
-                                {"source": "b.txt", "observation": findings[1]},
-                            ],
-                            "changes": [],
-                            "tests": [],
-                            "limitations": [],
-                        }
-                    )
-                )
+                answer = AIMessage(content="Coordinated both specialists")
             else:
                 answer = AIMessage(
                     content="",
@@ -275,8 +261,9 @@ async def test_coding_harness_coordinates_two_readonly_specialists(tmp_path):
         assert result.status == "completed"
         report = json.loads(result.result)
         assert report["summary"] == "Coordinated both specialists"
-        assert "ALPHA" in report["evidence"][0]["observation"]
-        assert "BETA" in report["evidence"][1]["observation"]
+        sources = [row["source"] for row in report["evidence"]]
+        assert any(source.startswith("a.txt") for source in sources)
+        assert any(source.startswith("b.txt") for source in sources)
         children = await DelegationLedger(app.store, app.executions).list(session.id)
         assert len(children) == 2
         assert all(row["status"] == "completed" for row in children)

@@ -13,7 +13,7 @@ from test_atomic_tools import ScriptModel
 
 from deep_harness.application.capabilities import CORE_TOOLS, WEB_TOOLS
 from deep_harness.application.permissions import approval_reason
-from deep_harness.application.shell import BashArgs, bash, drain_output
+from deep_harness.application.shell import TerminalArgs, drain_output, run_terminal
 from deep_harness.application.tools import TOOL_ARGUMENTS, ToolGateway, tool_definitions
 from deep_harness.application.workspace import PROJECT_PROMPT
 from deep_harness.bootstrap import ProjectHost
@@ -39,7 +39,7 @@ def scope_for(tmp_path):
 
 def session_for(mode):
     return Session(
-        "one", "profile", "operator", "prompt", ("bash",), "standard", permission_mode=mode
+        "one", "profile", "operator", "prompt", ("terminal",), "standard", permission_mode=mode
     )
 
 
@@ -48,7 +48,7 @@ def session_for(mode):
 def test_every_command_requires_per_call_approval(tmp_path, mode, command):
     session = session_for(mode)
     scope = scope_for(tmp_path)
-    call = ToolCall("one", "bash", {"command": command, "cwd": "."})
+    call = ToolCall("one", "terminal", {"command": command, "cwd": "."})
     gateway = ToolGateway(scope, session, None, None)
     assert gateway.approval_reason(call) is not None
     assert approval_reason(call, session, scope, lambda path: tmp_path / path) is not None
@@ -58,7 +58,7 @@ def test_every_command_requires_per_call_approval(tmp_path, mode, command):
 def test_full_mode_still_skips_approval(tmp_path, command):
     session = session_for("full")
     scope = scope_for(tmp_path)
-    call = ToolCall("one", "bash", {"command": command, "cwd": "."})
+    call = ToolCall("one", "terminal", {"command": command, "cwd": "."})
     assert ToolGateway(scope, session, None, None).approval_reason(call) is None
     assert approval_reason(call, session, scope, lambda path: tmp_path / path) is None
 
@@ -66,7 +66,7 @@ def test_full_mode_still_skips_approval(tmp_path, command):
 def test_outside_cwd_reason_is_preserved(tmp_path):
     session = session_for("ask")
     scope = scope_for(tmp_path)
-    call = ToolCall("one", "bash", {"command": COMMAND, "cwd": ".."})
+    call = ToolCall("one", "terminal", {"command": COMMAND, "cwd": ".."})
     reason = approval_reason(call, session, scope, lambda path: (tmp_path / path).resolve())
     assert reason == "在工作区外或敏感目录执行命令"
 
@@ -79,14 +79,17 @@ def test_core_grant_has_no_special_case_commands():
         "search_files",
         "repo_map",
         "write",
+        "write_output",
         "edit",
-        "bash",
+        "terminal",
         "context_pack",
         "load_skill",
         "task_plan",
         *WEB_TOOLS,
     }
-    definition = next(spec for spec in tool_definitions(("bash",)) if spec["name"] == "bash")
+    definition = next(
+        spec for spec in tool_definitions(("terminal",)) if spec["name"] == "terminal"
+    )
     description = definition["description"]
     assert "per call" in description
     assert "clock" not in description.lower()
@@ -94,8 +97,8 @@ def test_core_grant_has_no_special_case_commands():
 
 
 async def test_real_shell_command_returns_stdout_text(tmp_path):
-    result = await bash(
-        BashArgs(command=COMMAND, shell="auto", timeout_seconds=15),
+    result = await run_terminal(
+        TerminalArgs(command=COMMAND, timeout_seconds=15),
         lambda path: tmp_path / path,
     )
     assert result["exit_code"] == 0
@@ -144,8 +147,8 @@ async def test_windows_powershell_output_is_utf8(
         "deep_harness.application.shell.shutil.which",
         lambda name: str(executable) if name == "powershell" else None,
     )
-    result = await bash(
-        BashArgs(command=command, shell="powershell", timeout_seconds=15),
+    result = await run_terminal(
+        TerminalArgs(command=command, timeout_seconds=15),
         lambda path: tmp_path / path,
     )
     assert result["exit_code"] == exit_code, result["stderr"]
@@ -175,7 +178,7 @@ class OneCommandChat(BaseChatModel):
             answer = AIMessage(
                 content="",
                 tool_calls=[
-                    {"name": "bash", "args": {"command": self.command}, "id": "command-1"}
+                    {"name": "terminal", "args": {"command": self.command}, "id": "command-1"}
                 ],
             )
         else:
@@ -187,11 +190,11 @@ class OneCommandChat(BaseChatModel):
 async def test_agent_command_follows_approval_mode(tmp_path, mode, monkeypatch):
     dispatched = []
 
-    async def fake_bash(arguments, path):
+    async def fake_terminal(arguments, path, *args, **kwargs):
         dispatched.append(arguments.command)
         return {"exit_code": 0, "stdout": "harness-stdout", "stderr": ""}
 
-    monkeypatch.setattr("deep_harness.application.tools.bash", fake_bash)
+    monkeypatch.setattr("deep_harness.application.tools.run_terminal", fake_terminal)
     host = ProjectHost(
         tmp_path / "state",
         tmp_path,
@@ -200,7 +203,7 @@ async def test_agent_command_follows_approval_mode(tmp_path, mode, monkeypatch):
     try:
         app = await host.application("one")
         session = await app.create_session(
-            "create", "Use bash", ("bash",), permission_mode=mode,
+            "create", "Use bash", ("terminal",), permission_mode=mode,
             full_access_acknowledged=(mode == "full"),
         )
         admission = await app.submit(session.id, "send", "运行一条本地命令")
@@ -210,7 +213,7 @@ async def test_agent_command_follows_approval_mode(tmp_path, mode, monkeypatch):
             assert pending.status == "waiting_approval"
             assert dispatched == []
             approval = (await app.sessions.status(session.id))["approvals"][0]
-            assert approval["proposal"]["tool_name"] == "bash"
+            assert approval["proposal"]["tool_name"] == "terminal"
             assert approval["proposal"]["arguments"]["command"] == COMMAND
             await app.approve(session.id, approval["id"], pending.generation, "approve")
             await app.wait_idle()
@@ -225,28 +228,28 @@ async def test_failed_command_does_not_open_duplicate_approval(tmp_path, monkeyp
     dispatched = []
     corrected = "echo corrected"
 
-    async def fake_bash(arguments, path):
+    async def fake_terminal(arguments, path, *args, **kwargs):
         dispatched.append(arguments.command)
         if arguments.command == corrected:
             return {"exit_code": 0, "stdout": "corrected", "stderr": ""}
         return {"exit_code": 1, "stdout": "", "stderr": "ParseException"}
 
-    monkeypatch.setattr("deep_harness.application.tools.bash", fake_bash)
+    monkeypatch.setattr("deep_harness.application.tools.run_terminal", fake_terminal)
     host = ProjectHost(
         tmp_path / "state",
         tmp_path,
         lambda scope: LangChainModel(ScriptModel(calls=[
-            {"name": "bash", "args": {"command": COMMAND}},
+            {"name": "terminal", "args": {"command": COMMAND}},
             {"name": "read", "args": {"path": "notes.txt"}},
-            {"name": "bash", "args": {"command": COMMAND}},
-            {"name": "bash", "args": {"command": corrected}},
+            {"name": "terminal", "args": {"command": COMMAND}},
+            {"name": "terminal", "args": {"command": corrected}},
         ])),
     )
     (tmp_path / "notes.txt").write_text("text", encoding="utf-8")
     try:
         app = await host.application("one")
         session = await app.create_session(
-            "create", "Use bash", ("bash", "read"), engine=engine, permission_mode="auto",
+            "create", "Use bash", ("terminal", "read"), engine=engine, permission_mode="auto",
         )
         admission = await app.submit(session.id, "send", "执行命令")
         for command in (COMMAND, corrected):

@@ -2,6 +2,7 @@
 
 from deep_harness.application.capabilities import CAPABILITY_VERSION, WEB_TOOLS
 from deep_harness.application.config import ContextSettings
+from deep_harness.application.shell import resolve_shell_contract
 from deep_harness.application.tools import assert_tool_schemas_supported, tool_definitions
 from deep_harness.domain.context_policy import KERNEL_VERSION
 from deep_harness.domain.identity import fingerprint
@@ -10,7 +11,7 @@ from deep_harness.infrastructure.branches import BranchLedger
 from deep_harness.infrastructure.policies import PolicyLedger
 from deep_harness.runtime.harnesses import harness_contract
 
-SNAPSHOT_VERSION = 5
+SNAPSHOT_VERSION = 7
 
 
 def freeze_context_settings(
@@ -69,12 +70,14 @@ class SessionRuntime:
         )
         if "model" not in frozen_context:
             frozen_context = {**frozen_context, "model": dict(model.identity)}
+        shell_contract = resolve_shell_contract(self.scope)
         result = {
             "version": SNAPSHOT_VERSION,
             "engine": engine,
             "workspace": str(self.scope.workspace),
             "model": dict(model.identity),
-            "tools": tool_definitions(tools, mcp_catalog),
+            "tools": tool_definitions(tools, mcp_catalog, shell_contract=shell_contract),
+            "shell_contract": shell_contract.as_dict(),
             "execution": self.limits.model_dump(),
             "context_projection": frozen_context,
             "model_request_timeout": model.request_timeout,

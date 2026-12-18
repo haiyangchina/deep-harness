@@ -8,6 +8,8 @@ import subprocess
 import sys
 
 import pytest
+from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 from sqlalchemy import update
 from test_atomic_tools import ScriptModel
 
@@ -60,7 +62,7 @@ async def test_failed_coding_report_keeps_changes_and_restart_only_finalizes(tmp
     model = ScriptModel(
         calls=[
             {"name": "write", "args": {"path": "result.txt", "content": "written once"}},
-            {"name": "bash", "args": {"command": "echo verified"}},
+            {"name": "terminal", "args": {"command": "echo verified"}},
         ]
     )
 
@@ -73,7 +75,7 @@ async def test_failed_coding_report_keeps_changes_and_restart_only_finalizes(tmp
         session = await app.create_session(
             "create",
             "Use tools",
-            ("write", "bash"),
+            ("write", "terminal"),
             engine="deep",
             harness="coding",
             permission_mode="full",
@@ -84,7 +86,8 @@ async def test_failed_coding_report_keeps_changes_and_restart_only_finalizes(tmp
         result = await app.store.get_admission(admission.id, session.id)
         assert result.status == "completed"
         report = json.loads(result.result)
-        assert report["report_status"] == "unavailable"
+        assert report["report_status"] == "markdown"
+        assert report["summary"]
         assert report["execution_evidence"]["files"][0]["path"] == "result.txt"
         assert report["execution_evidence"]["commands"][0]["exit_code"] == 0
         async with app.store.transaction() as conn:
@@ -184,9 +187,9 @@ async def test_patch_approval_preflight_and_per_file_receipts(
 async def test_job_accepts_final_verifier_after_failed_baseline_and_write(tmp_path):
     command = "echo verified"
     script = [
-        {"name": "bash", "args": {"command": "exit 1", "purpose": "reproduce"}},
+        {"name": "terminal", "args": {"command": "exit 1", "purpose": "reproduce"}},
         {"name": "write", "args": {"path": "result.txt", "content": "fixed"}},
-        {"name": "bash", "args": {"command": command, "purpose": "verify"}},
+        {"name": "terminal", "args": {"command": command, "purpose": "verify"}},
     ]
 
     class VerifyingModel(ScriptModel):
@@ -223,7 +226,7 @@ async def test_job_accepts_final_verifier_after_failed_baseline_and_write(tmp_pa
                 ],
             )
         )
-        for name in ("bash", "write", "bash"):
+        for name in ("terminal", "write", "terminal"):
             await app.wait_idle()
             stage = (await app.jobs.detail(job["id"]))["stages"][0]
             session_id = stage["session_id"]
@@ -264,10 +267,10 @@ async def test_coding_diff_includes_shell_and_binds_verification_to_worktree(
             "expected_sha256": hashlib.sha256(b"remove this\n").hexdigest(),
             "diff": "--- a/remove.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-remove this\n",
         }]}},
-        {"name": "bash", "args": {
+        {"name": "terminal", "args": {
             "command": "echo changed > shell.txt\necho ignored > cache.generated",
         }},
-        {"name": "bash", "args": {"command": "echo verified", "purpose": "verify"}},
+        {"name": "terminal", "args": {"command": "echo verified", "purpose": "verify"}},
     ]
     if last_edit:
         calls.append({"name": "write", "args": {"path": "late.txt", "content": "late"}})
@@ -316,32 +319,6 @@ async def test_coding_diff_includes_shell_and_binds_verification_to_worktree(
         assert b"-remove this" in result.stdout
 
 
-async def test_project_instructions_wait_for_approval_and_follow_ancestor_order(tmp_path):
-    (tmp_path / "pkg").mkdir()
-    (tmp_path / "AGENTS.md").write_text("root guidance", encoding="utf-8")
-    (tmp_path / "pkg" / "AGENTS.md").write_text("package guidance", encoding="utf-8")
-    calls = [{"name": "project_instructions", "args": {"path": "pkg/new.py"}}]
-    host = ProjectHost(
-        tmp_path / "state", tmp_path, lambda _: LangChainModel(ScriptModel(calls=calls))
-    )
-    try:
-        app = await host.application("one")
-        session = await app.create_session("create", "Code", engine="deep", harness="coding")
-        admission = await app.submit(session.id, "run", "Read the project guides")
-        await app.wait_idle()
-        pending = (await app.sessions.status(session.id))["approvals"][0]
-        assert pending["proposal"]["scope_key"] == "sensitive:path"
-        await app.approve(session.id, pending["id"], pending["generation"], "approve")
-        await app.wait_idle()
-        history = await app.store.history(session.id, admission_id=admission.id)
-        evidence = json.loads(next(row["content"] for row in history if row["role"] == "tool"))
-        assert [(item["scope"], item["text"]) for item in evidence["files"]] == [
-            (".", "root guidance"), ("pkg", "package guidance"),
-        ]
-    finally:
-        await host.close()
-
-
 async def test_coding_markdown_answer_preserves_read_receipts_without_repair(tmp_path):
     class MarkdownModel(ScriptModel):
         def _generate(self, messages, stop=None, run_manager=None, **kwargs):
@@ -373,34 +350,119 @@ async def test_coding_markdown_answer_preserves_read_receipts_without_repair(tmp
         await host.close()
 
 
-async def test_coding_requires_current_scoped_instructions_before_editing(tmp_path):
-    (tmp_path / "AGENTS.md").write_text("Root rules", encoding="utf-8")
-    (tmp_path / "pkg").mkdir()
-    (tmp_path / "pkg" / "AGENTS.md").write_text("Package rules", encoding="utf-8")
-    model = ScriptModel(calls=[
-        {"name": "write", "args": {"path": "pkg/result.txt", "content": "too early"}},
-        {"name": "project_instructions", "args": {"path": "pkg/result.txt"}},
-        {"name": "write", "args": {"path": "pkg/result.txt", "content": "after instructions"}},
-    ])
+class ArchitectureMarkdownModel(ScriptModel):
+    """Reads after a listing, then answers directly in Markdown with a Mermaid diagram."""
+
+    from pydantic import Field
+
+    bound: list[set[str]] = Field(default_factory=list)
+    finalizing_messages: list[list] = Field(default_factory=list)
+
+    def __init__(self):
+        super().__init__(calls=[])
+
+    def bind_tools(self, tools, **kwargs):
+        self.bound.append({
+            getattr(tool, "name", None) or tool.get("name") for tool in tools
+        })
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        if str(messages[-1].content).startswith("Give the final coding report now"):
+            self.finalizing_messages.append(list(messages))
+        results = [message for message in messages if message.type == "tool"]
+        if len(results) == 0:
+            answer = AIMessage(content="", tool_calls=[{
+                "id": "list-1", "name": "list_files", "args": {"path": "."},
+            }])
+        elif len(results) == 1:
+            answer = AIMessage(content="", tool_calls=[{
+                "id": "read-1", "name": "read_files",
+                "args": {"files": [{"path": "README.md"}, {"path": "main.py"}]},
+            }])
+        else:
+            answer = AIMessage(
+                content="# 项目架构\n\n```mermaid\nflowchart TB\n  CLI --> Core\n```\n\n"
+                        "入口在 `main.py`。"
+            )
+        return ChatResult(generations=[ChatGeneration(message=answer)])
+
+
+async def test_architecture_request_reads_after_listing_and_keeps_markdown_answer(tmp_path):
+    (tmp_path / "README.md").write_text("# Demo\n", encoding="utf-8")
+    (tmp_path / "main.py").write_text("print('hi')\n", encoding="utf-8")
+    model = ArchitectureMarkdownModel()
     host = ProjectHost(tmp_path / "state", tmp_path, lambda _: LangChainModel(model))
     try:
         app = await host.application("one")
         session = await app.create_session(
-            "create", "Use tools", ("write", "project_instructions"),
-            engine="deep", harness="coding", permission_mode="full", full_access_acknowledged=True,
+            "create", "Architecture analysis", engine="deep", harness="coding",
         )
-        admission = await app.submit(session.id, "edit", "Create the requested file")
+        admission = await app.submit(session.id, "arch", "全面分析项目，绘制出项目的架构图")
         await app.wait_idle()
         result = await app.store.get_admission(admission.id, session.id)
-        assert result.status == "completed"
+        assert result.status == "completed", result.result
+        report = json.loads(result.result)
+        assert report["report_status"] == "markdown"
+        assert "```mermaid" in report["summary"]
+        assert "CLI --> Core" in report["summary"]
+        sources = [row["source"] for row in report["evidence"]]
+        assert any(source.startswith("README.md") for source in sources)
+        assert any(source.startswith("main.py") for source in sources)
+        # The first read after the listing executed instead of being refused.
         history = await app.store.history(session.id, admission_id=admission.id)
-        tool_results = [row["content"] for row in history if row["role"] == "tool"]
-        assert tool_results[0].startswith("Tool refused [project_instructions_required]")
-        assert [row["path"] for row in json.loads(tool_results[1])["files"]] == [
-            "AGENTS.md", "pkg/AGENTS.md",
-        ]
-        assert (tmp_path / "pkg" / "result.txt").read_text() == "after instructions"
+        tool_contents = [row["content"] for row in history if row["role"] == "tool"]
+        assert not any("deliverable_write_required" in text for text in tool_contents)
+        assert any("README.md" in text for text in tool_contents)
+        # No tool narrowing: read tools remained visible on every model call.
+        assert model.bound and all(
+            {"read_files", "list_files", "write"} <= tools for tools in model.bound
+        )
+    finally:
+        await host.close()
 
+
+async def test_truncated_markdown_answer_is_kept_and_flagged(tmp_path):
+    class TruncatedModel(ScriptModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            if not any(message.type == "tool" for message in messages):
+                answer = AIMessage(content="", tool_calls=[{
+                    "id": "c1", "name": "read", "args": {"path": "main.py"},
+                }])
+            else:
+                answer = AIMessage(
+                    content="# 结论\n\n```mermaid\nflowchart TB\n  A --> B\n```",
+                    response_metadata={"done_reason": "length"},
+                )
+            return ChatResult(generations=[ChatGeneration(message=answer)])
+
+    (tmp_path / "main.py").write_text("def greet():\n    return 1\n", encoding="utf-8")
+    model = TruncatedModel(calls=[])
+    host = ProjectHost(tmp_path / "state", tmp_path, lambda _: LangChainModel(model))
+    try:
+        app = await host.application("one")
+        session = await app.create_session(
+            "create", "Architecture analysis", engine="deep", harness="coding",
+        )
+        admission = await app.submit(session.id, "arch", "全面分析项目，绘制出项目的架构图")
+        await app.wait_idle()
+        result = await app.store.get_admission(admission.id, session.id)
+        assert result.status == "completed", result.result
+        report = json.loads(result.result)
+        assert report["report_status"] == "markdown"
+        assert "A --> B" in report["summary"]
+        async with app.store.engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    s.model_receipts.select().where(
+                        s.model_receipts.c.admission_id == admission.id
+                    )
+                )
+            ).mappings().all()
+        assert any(
+            (row["response"].get("response_metadata") or {}).get("harness_truncated") is True
+            for row in rows
+        )
     finally:
         await host.close()
 

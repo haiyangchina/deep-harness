@@ -4,16 +4,24 @@ model:
   provider: ollama
   name: qwen3.5:9b
   base_url: http://127.0.0.1:11434
-  request_timeout_seconds: 180
-  context_window_tokens: 32768
+  # Whole-request timeout (prefill + full decode). Local 8K output plus a
+  # long context can legitimately take several minutes, so keep this well
+  # above the previous 180s that truncated valid long answers.
+  request_timeout_seconds: 420
+  # 40K window with an 8K output reserve keeps the previous ~32K input ceiling.
+  context_window_tokens: 40960
+  # Provider-level single-call output cap (Ollama num_predict).
+  max_output_tokens: 8192
   reasoning: false
   keep_alive: 30m
   request_timeout_seconds_max: 1800
   context_window_tokens_min: 4096
   context_window_tokens_max: 1000000
+  max_output_tokens_min: 256
+  max_output_tokens_max: 65536
   probe_timeout_seconds: 5
   remote_timeout_seconds: 90
-  context_output_reserve_tokens: 2048
+  context_output_reserve_tokens: 8192
   diagnostic_timeout_seconds: 10
   remote_max_retries: 0
 web:
@@ -97,20 +105,25 @@ web:
   evidence_diagnostic_chars: 1000
   jina_preview_lines: 3
 execution:
-  max_model_calls: 16
-  max_model_calls_max: 128
-  max_tool_calls: 64
+  max_model_calls: 500
+  max_model_calls_max: 1024
+  max_tool_calls: 512
   max_tool_calls_max: 1024
-  max_run_tokens: 100000
-  max_run_tokens_min: 100
+  # 0 means unlimited: runs are bounded by model calls, wall clock, loop
+  # detection and per-call context/output caps. A positive value keeps a
+  # cumulative input+output token fuse.
+  max_run_tokens: 0
+  max_run_tokens_min: 0
   max_run_tokens_max: 10000000
-  wall_seconds: 600
-  wall_seconds_max: 3600
+  # Cumulative active seconds per admission (across retries). 7200s fits
+  # roughly 120-240 local calls at the measured 30-60s per call.
+  wall_seconds: 7200
+  wall_seconds_max: 28800
   # Per-tool await ceiling. A single tool call that hangs must fail within this
   # bound instead of consuming the whole wall budget with no progress events.
   # Bound only the execution, after the effect is durably dispatched; a timeout
   # is therefore an unknown_effect requiring reconciliation, never a retry.
-  # Kept above the 120s max of a single bash command so bash can report its own
+  # Kept above the 120s max of a single terminal command so it can report its own
   # precise timeout; this ceiling targets tools that hang with no internal bound.
   tool_execution_timeout_seconds: 150
   tool_execution_timeout_seconds_min: 1
@@ -122,14 +135,14 @@ stage:
   goal_max_length: 1600
   acceptance_max_length: 600
 job_budget:
-  wall_seconds: 1800
+  wall_seconds: 14400
   wall_seconds_max: 28800
-  max_model_calls: 48
+  max_model_calls: 500
   max_model_calls_max: 1024
-  max_tool_calls: 192
+  max_tool_calls: 512
   max_tool_calls_max: 8192
-  max_run_tokens: 300000
-  max_run_tokens_min: 100
+  max_run_tokens: 0
+  max_run_tokens_min: 0
   max_run_tokens_max: 10000000
 jobs:
   request_id_max_length: 128
@@ -152,6 +165,12 @@ files:
   max_bytes: 8388608
   output_chars: 24000
   write_lock_seconds: 10
+tools:
+  # Tool results above this UTF-8 byte size are persisted as an artifact; the
+  # model only receives a short head/tail preview plus the artifact id.
+  output_spill_bytes: 32768
+  output_preview_head_chars: 8192
+  output_preview_tail_chars: 2048
 patch:
   max_files: 8
   max_file_diff_chars: 16000
@@ -175,6 +194,7 @@ api:
   evidence_max_length: 2000
 workspace:
   pattern_max_length: 256
+  project_instructions_max_chars: 24000
   max_results: 80
   max_results_max: 200
   query_max_length: 256
@@ -185,7 +205,16 @@ workspace:
   match_preview_chars: 240
   search_context_enabled: true
   search_context_files: 3
-  skip_directories: [.git, .state, .idea, .venv, venv, node_modules, __pycache__, .pytest_cache, .ruff_cache, dist, build]
+  skip_directories: [.git, .state, .idea, .venv, venv, node_modules, __pycache__, .pytest_cache, .ruff_cache, dist, build, outputs]
+outputs:
+  directory: outputs
+  timestamp_format: "%Y%m%d-%H%M%S"
+  timezone: local
+  max_slug_chars: 80
+  fallback_slug: output
+  default_extension: .md
+  collision_limit: 99
+  allowed_extensions: [.md, .markdown, .html, .htm, .svg, .txt, .json, .csv]
 shell:
   command_max_length: 32000
   timeout_seconds: 30
@@ -222,8 +251,7 @@ harness_evidence:
   source_max_length: 1000
   observation_max_length: 4000
 harness_report:
-  finalization_timeout_seconds: 45
-  finalization_output_tokens: 640
+  finalization_timeout_seconds: 420
   # 保留历史覆盖配置的兼容性。Coding 可读文本直接交付。
   repair_input_chars: 8000
   repair_timeout_seconds: 20
@@ -320,6 +348,9 @@ loops:
   repeated_search_threshold: 3
   no_new_info_threshold: 2
   no_progress_threshold: 6
+  deliverable_no_progress_threshold: 12
+  deliverable_repeated_read_threshold: 8
+  deliverable_write_after_batches: 2
 finalization:
   enabled: true
   budget_ratio: 0.85

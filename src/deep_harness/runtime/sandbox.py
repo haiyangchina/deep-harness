@@ -87,8 +87,6 @@ class DockerExecutor:
         self.image_id = fields[1]
 
     def validate(self, arguments, resolve):
-        if arguments.shell == "powershell":
-            raise DomainError("shell_unavailable", "The server sandbox uses a POSIX shell")
         resolve(arguments.cwd)
 
     def argv(self, name, workspace):

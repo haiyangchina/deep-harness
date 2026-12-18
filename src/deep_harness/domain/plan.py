@@ -62,7 +62,7 @@ class Plan:
 
 
 PLAN_MODE_READ_TOOLS = frozenset({
-    "read", "read_files", "list_files", "search_files", "project_instructions",
+    "read", "read_files", "list_files", "search_files",
     "symbols", "code_navigation",
 })
 

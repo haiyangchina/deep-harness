@@ -113,7 +113,7 @@ export function TaskInspector() {
   const sessionId = conversation?.id ?? ''
   const [tab, setTab] = useState('activity')
   return (
-    <aside className="inspector">
+    <div className="inspector">
       <header>
         <span className="eyebrow">TASK CONTEXT</span>
         <h3>任务上下文</h3>
@@ -241,6 +241,6 @@ export function TaskInspector() {
         <span className="dot" />
         {runtime.catalog ? '服务器 API' : '本机 API · 私有连接'}
       </div>
-    </aside>
+    </div>
   )
 }

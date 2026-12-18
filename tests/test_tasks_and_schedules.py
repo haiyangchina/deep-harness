@@ -138,12 +138,12 @@ async def test_stop_gate_verification_requires_fresh_successful_receipt():
         {
             "role": "assistant",
             "content": "",
-            "tool_calls": [{"id": "c1", "name": "bash", "args": {"command": "pytest -q"}}],
+            "tool_calls": [{"id": "c1", "name": "terminal", "args": {"command": "pytest -q"}}],
         },
         {
             "role": "tool",
             "tool_call_id": "c1",
-            "name": "bash",
+            "name": "terminal",
             "content": json.dumps({"exit_code": 0}),
         },
     ]

@@ -11,10 +11,15 @@ from deep_harness.application.config import ExecutionSettings, load_telemetry_se
 from deep_harness.application.harness_spec import normalize_harness
 from deep_harness.application.instance_config import WorkspaceSettings
 from deep_harness.application.jobs import ConfiguredStep, CreateJob, StagePlan
-from deep_harness.application.workspace import CODING_RESEARCH_TOOLS, READ_TOOLS
+from deep_harness.application.workspace import (
+    CODING_RESEARCH_TOOLS,
+    DELIVERABLE_GUIDE,
+    READ_TOOLS,
+)
 from deep_harness.bootstrap import ProjectHost
 from deep_harness.domain.identity import fingerprint
 from deep_harness.domain.models import DomainError, is_coding_like
+from deep_harness.domain.shell_contract import TERMINAL_TOOL
 from deep_harness.infrastructure.connectors import HttpTools
 from deep_harness.infrastructure.web.projects import LocalProjects
 from deep_harness.infrastructure.web.settings import WebSettings
@@ -22,8 +27,8 @@ from deep_harness.runtime.model_factory import CatalogEntry, ModelCatalog
 from deep_harness.runtime.sandbox import DockerExecutor
 
 SANDBOX_CODING = CODING_RESEARCH_TOOLS | {
-    "write", "edit", "apply_patch", "bash", "delegate_task", "check_delegation",
-    "merge_delegations",
+    "write", "write_output", "edit", "apply_patch", TERMINAL_TOOL, "delegate_task",
+    "check_delegation", "merge_delegations",
 }
 
 
@@ -235,7 +240,7 @@ class InstanceHost:
         workspace = self.workspaces[workspace_id]
         available = set(READ_TOOLS) | set(workspace.mcp_tools) | set(self.connectors.catalog)
         if workspace.mode == "sandbox":
-            available.add("bash")
+            available.add(TERMINAL_TOOL)
             if managed_coding:
                 available.update(SANDBOX_CODING)
         return available
@@ -284,6 +289,8 @@ class InstanceHost:
             defaults = SANDBOX_CODING if managed_coding else ()
         requested = agent.tools if agent else (defaults if body.tools is None else body.tools)
         tools = self.tool_names(workspace_id, requested, managed_coding=managed_coding)
+        if {"write", "write_output"} & set(tools) and DELIVERABLE_GUIDE.strip() not in prompt:
+            prompt = f"{prompt}\n\n{DELIVERABLE_GUIDE.strip()}"
         self.models.get(
             model_id,
             tools=bool(tools),

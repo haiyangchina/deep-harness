@@ -63,7 +63,7 @@ def test_tool_binding_rejects_ungranted_tools():
     doc = parse(
         "---\nname: writer\ndescription: Writes\nallowed-tools: write\n---\nbody\n"
     )
-    validate_tool_binding(doc, {"read", "write", "bash"})  # all required tools granted
+    validate_tool_binding(doc, {"read", "write", "terminal"})  # all required tools granted
     with pytest.raises(DomainError):
         validate_tool_binding(doc, {"read"})  # write is required but not granted
 

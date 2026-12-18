@@ -67,6 +67,32 @@ export async function downloadResource(path: string, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
+
+type BinaryBody = { data: ArrayBuffer; media_type: string; message?: string; code?: string }
+
+export async function requestBytes(path: string): Promise<{ data: ArrayBuffer; mediaType: string }> {
+  if (window.deepHarness) {
+    const result = await window.deepHarness.request<{ status: number; body: BinaryBody }>({
+      path, method: 'GET', response: 'binary'
+    })
+    if (result.status >= 300) {
+      throw new HttpError(result.body.message || '读取失败', result.status, result.body.code)
+    }
+    return { data: result.body.data, mediaType: result.body.media_type }
+  }
+  const response = await fetch(path)
+  if (!response.ok) {
+    const body = await response.json().catch(() => null) as ErrorBody | null
+    throw new HttpError(body?.message || '读取失败', response.status, body?.code)
+  }
+  return { data: await response.arrayBuffer(), mediaType: response.headers.get('content-type') || '' }
+}
+
+export async function requestText(path: string): Promise<string> {
+  const { data } = await requestBytes(path)
+  return new TextDecoder('utf-8').decode(data)
+}
+
 export async function imageResource(path: string) {
   if (!window.deepHarness) return path
   const { status, body } = await window.deepHarness.request<{

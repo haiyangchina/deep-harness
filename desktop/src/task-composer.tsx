@@ -18,10 +18,13 @@ interface TaskComposerProps {
   removeImage: (index: number) => void
   files: File[]
   setFiles: (files: File[]) => void
+  artifactRefs: { id: string; name: string }[]
+  removeArtifactRef: (id: string) => void
 }
 export function TaskComposer({
   draft, pending, paused, updateDraft, send, openModelSettings,
-  images, loadImage, imagesDisabled, addImages, removeImage, files, setFiles
+  images, loadImage, imagesDisabled, addImages, removeImage, files, setFiles,
+  artifactRefs, removeArtifactRef
 }: TaskComposerProps) {
   const conversation = useStore($conversation)
   const busy = useStore($busy)
@@ -90,6 +93,11 @@ export function TaskComposer({
           disabled={pending || busy} onClick={() => setFiles(files.filter((_, i) => i !== index))}>
           移除 {file.name}
         </button>)}
+        {artifactRefs.map(ref => <button key={ref.id} type="button" className="artifact-ref-chip"
+          disabled={pending || busy} title="引用该产物作为本轮对话上下文，点击移除"
+          onClick={() => removeArtifactRef(ref.id)}>
+          产物 · {ref.name} ×
+        </button>)}
         <div className="composer-bottom">
           <div className="actions composer-tools">
             <FilePicker add={addSelected} disabled={pickerDisabled} />
@@ -126,7 +134,7 @@ export function TaskComposer({
               </button>
             ) : (
               <button type="button" className="primary send"
-                disabled={busy || paused || (Boolean(sessionId) && !draft.trim() && !images.length && !pending)}
+                disabled={busy || paused || (Boolean(sessionId) && !draft.trim() && !images.length && !artifactRefs.length && !pending)}
                 onClick={send}>
                 {pending ? '核对后重试相同请求' : sessionId ? '发送 ↑' : '新建会话 →'}
               </button>

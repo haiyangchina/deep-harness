@@ -1,5 +1,5 @@
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
-import { readFile, writeFile, mkdir, realpath, rename, rm } from 'node:fs/promises'
+import { app, BrowserWindow, dialog, ipcMain, shell, WebContentsView } from 'electron'
+import { readFile, writeFile, mkdir, realpath, rename, rm, stat } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -89,6 +89,142 @@ async function boot() {
   window.webContents.on('will-navigate', (event, url) => {
     if (url !== page) event.preventDefault()
   })
+  const OPENABLE_EXTENSIONS = new Set([
+    '.md', '.markdown', '.txt', '.html', '.htm', '.svg', '.json', '.csv',
+    '.png', '.jpg', '.jpeg', '.webp', '.pdf'
+  ])
+  const BROWSER_PREVIEW_EXTENSIONS = new Set(['.html', '.htm', '.svg'])
+  async function allowedPath(value: unknown): Promise<string> {
+    if (typeof value !== 'string' || !path.isAbsolute(value) || value.includes('\0'))
+      throw new Error('无效的文件路径')
+    const target = await realpath(value)
+    const roots = [...projects.map(row => row.workspace), settings.stateDir].filter(Boolean)
+    let inside = false
+    for (const root of roots) {
+      try {
+        const real = await realpath(root)
+        const relative = path.relative(real, target)
+        if (relative && !relative.startsWith('..') && !path.isAbsolute(relative)) {
+          inside = true
+          break
+        }
+      } catch {
+        /* A project directory that no longer exists cannot own files. */
+      }
+    }
+    if (!inside) throw new Error('只能操作项目工作区内的文件')
+    if (!(await stat(target)).isFile()) throw new Error('只能操作普通文件')
+    return target
+  }
+  function normalizeHttpUrl(raw: unknown): string {
+    if (typeof raw !== 'string') throw new Error('无效的网址')
+    let value = raw.trim()
+    if (!value || value.length > 4096 || /[\s\u0000-\u001f]/.test(value)) throw new Error('无效的网址')
+    if (/^[a-z][a-z0-9+.-]*:/i.test(value) && !/^https?:\/\//i.test(value) &&
+        !/^[^/?#\s]+:\d+(?:[/?#]|$)/.test(value)) {
+      throw new Error('仅支持打开 http/https 网页')
+    }
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) value = 'http://' + value
+    let parsed: URL
+    try {
+      parsed = new URL(value)
+    } catch {
+      throw new Error('无效的网址')
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+      throw new Error('仅支持打开 http/https 网页')
+    return parsed.href
+  }
+  const browserViews = new Map<string, WebContentsView>()
+  let browserSessionReady = false
+  const browserTabId = (value: unknown) => {
+    if (typeof value !== 'string' || !/^[a-z0-9:-]{1,120}$/i.test(value))
+      throw new Error('无效的浏览器标签')
+    return value
+  }
+  const sendBrowser = (tabId: string, event: Record<string, unknown>) => {
+    if (window.isDestroyed() || window.webContents.isDestroyed()) return
+    window.webContents.send('deep-harness:browser-event', { tabId, ...event })
+  }
+  const emitBrowserState = (tabId: string, view: WebContentsView, failure?: string) => {
+    const contents = view.webContents
+    if (contents.isDestroyed()) return
+    const current = contents.getURL()
+    const url = /^https?:\/\//i.test(current) ? current : ''
+    sendBrowser(tabId, {
+      type: 'state',
+      url,
+      title: contents.getTitle() || '浏览器',
+      loading: contents.isLoading(),
+      canGoBack: contents.navigationHistory.canGoBack(),
+      canGoForward: contents.navigationHistory.canGoForward(),
+      ...(failure ? { error: failure } : {})
+    })
+  }
+  function browserView(tabId: string): WebContentsView {
+    const existing = browserViews.get(tabId)
+    if (existing) return existing
+    const view = new WebContentsView({
+      webPreferences: {
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        webviewTag: false,
+        partition: 'persist:harness-browser'
+      }
+    })
+    view.setBackgroundColor('#ffffff')
+    view.setBounds({ x: 0, y: 0, width: 0, height: 0 })
+    view.setVisible(false)
+    const contents = view.webContents
+    if (!browserSessionReady) {
+      browserSessionReady = true
+      contents.session.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false))
+      contents.session.on('will-download', event => event.preventDefault())
+    }
+    contents.setWindowOpenHandler(({ url }) => {
+      try {
+        sendBrowser(tabId, { type: 'open-tab', url: normalizeHttpUrl(url) })
+      } catch {
+        /* Popups outside http/https are dropped. */
+      }
+      return { action: 'deny' }
+    })
+    contents.on('will-navigate', (event, url) => {
+      if (!/^https?:\/\//i.test(url)) event.preventDefault()
+    })
+    const emit = () => emitBrowserState(tabId, view)
+    contents.on('did-navigate', emit)
+    contents.on('did-navigate-in-page', (_event, _url, isMainFrame) => {
+      if (isMainFrame) emit()
+    })
+    contents.on('did-start-loading', emit)
+    contents.on('did-stop-loading', emit)
+    contents.on('page-title-updated', emit)
+    contents.on('did-fail-load', (_event, code, description, _url, isMainFrame) => {
+      if (isMainFrame !== false && code !== -3)
+        emitBrowserState(tabId, view, description || `加载失败 (${code})`)
+    })
+    contents.on('destroyed', () => {
+      if (browserViews.get(tabId) === view) browserViews.delete(tabId)
+    })
+    window.contentView.addChildView(view)
+    browserViews.set(tabId, view)
+    return view
+  }
+  async function loadBrowserUrl(view: WebContentsView, url: string) {
+    try {
+      await view.webContents.loadURL(url)
+    } catch {
+      /* Navigation failures are reported through did-fail-load. */
+    }
+  }
+  window.on('closed', () => {
+    for (const view of browserViews.values()) {
+      if (!view.webContents.isDestroyed()) view.webContents.close()
+    }
+    browserViews.clear()
+  })
   const info = () => ({ ready: runtime.ready, settings, error: runtime.error, projects, projectId })
   const handlers: Record<string, (value: any) => unknown> = {
     info,
@@ -134,6 +270,110 @@ async function boot() {
         return await openProject(id)
       } finally {
         changing = false
+      }
+    },
+    'reveal-path': async value => {
+      const target = await allowedPath(value)
+      shell.showItemInFolder(target)
+    },
+    'open-path': async value => {
+      const target = await allowedPath(value)
+      if (!OPENABLE_EXTENSIONS.has(path.extname(target).toLowerCase()))
+        throw new Error('不支持在默认应用中打开该文件类型')
+      const failure = await shell.openPath(target)
+      if (failure) throw new Error(failure)
+    },
+    'save-file': async value => {
+      const rawName = value && typeof value === 'object' && typeof value.name === 'string'
+        ? value.name : ''
+      const name = path.basename(rawName).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').slice(0, 120)
+      if (!name || name === '.' || name === '..') throw new Error('无效的文件名')
+      const data = value?.data
+      const bytes = data instanceof ArrayBuffer
+        ? Buffer.from(data)
+        : ArrayBuffer.isView(data)
+          ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+          : null
+      if (!bytes || bytes.byteLength > 8 * 1024 * 1024)
+        throw new Error('保存内容无效或超过 8MB')
+      const result = await dialog.showSaveDialog(window, {
+        defaultPath: path.join(app.getPath('documents'), name)
+      })
+      if (result.canceled || !result.filePath) return false
+      await writeFile(result.filePath, bytes)
+      return true
+    },
+    browser: async value => {
+      if (!value || typeof value !== 'object') throw new Error('无效的浏览器操作')
+      const tabId = browserTabId(value.tabId)
+      const action = value.action
+      if (action === 'bounds') {
+        const view = browserViews.get(tabId)
+        if (!view) return
+        const bounds = value.bounds
+        if (!bounds || typeof bounds !== 'object') {
+          view.setVisible(false)
+          return
+        }
+        const numbers = [bounds.x, bounds.y, bounds.width, bounds.height]
+        if (!numbers.every(item => typeof item === 'number' && Number.isFinite(item)))
+          throw new Error('无效的浏览器区域')
+        const width = Math.max(0, Math.round(bounds.width))
+        const height = Math.max(0, Math.round(bounds.height))
+        if (width < 1 || height < 1) {
+          view.setVisible(false)
+          return
+        }
+        view.setBounds({
+          x: Math.round(bounds.x), y: Math.round(bounds.y), width, height
+        })
+        view.setVisible(true)
+        return
+      }
+      if (action === 'close') {
+        const view = browserViews.get(tabId)
+        if (!view) return
+        browserViews.delete(tabId)
+        window.contentView.removeChildView(view)
+        if (!view.webContents.isDestroyed()) view.webContents.close()
+        return
+      }
+      if (action === 'external') {
+        const view = browserViews.get(tabId)
+        const current = view && !view.webContents.isDestroyed() ? view.webContents.getURL() : ''
+        if (!/^https?:\/\//i.test(current)) throw new Error('当前页面不是网页链接')
+        await shell.openExternal(current)
+        return
+      }
+      if (action === 'open' || action === 'navigate') {
+        const url = normalizeHttpUrl(value.url)
+        const view = browserView(tabId)
+        await loadBrowserUrl(view, url)
+        return
+      }
+      if (action === 'preview') {
+        const target = await allowedPath(value.path)
+        if (!BROWSER_PREVIEW_EXTENSIONS.has(path.extname(target).toLowerCase()))
+          throw new Error('内置浏览器仅预览 HTML/SVG 文件')
+        const view = browserView(tabId)
+        try {
+          await view.webContents.loadFile(target)
+        } catch {
+          /* Load failures are reported through did-fail-load. */
+        }
+        return
+      }
+      const view = browserViews.get(tabId)
+      if (!view) throw new Error('浏览器标签尚未打开')
+      const contents = view.webContents
+      if (action === 'back') {
+        if (contents.navigationHistory.canGoBack()) contents.navigationHistory.goBack()
+      } else if (action === 'forward') {
+        if (contents.navigationHistory.canGoForward()) contents.navigationHistory.goForward()
+      } else if (action === 'reload') {
+        contents.reload()
+      } else {
+        throw new Error('不支持的浏览器操作')
       }
     }
   }

@@ -118,7 +118,7 @@ export class LocalRuntime {
       || typeof request.upload.name !== 'string' || request.upload.name.length > 255
     )) throw new Error('无效的图片上传请求')
     if (request.response === 'binary' && (request.method !== 'GET' ||
-        !/\/(?:images\/[a-z0-9-]+|artifacts\/[a-z0-9-]+|bundle|diff)(?:\?|$)/.test(path))) {
+        !/\/(?:images\/[a-z0-9-]+|artifacts\/[a-z0-9-]+|deliverables\/[a-f0-9]{32}\/raw|bundle|diff)(?:\?|$)/.test(path))) {
       throw new Error('不支持下载此资源')
     }
     return localJson(

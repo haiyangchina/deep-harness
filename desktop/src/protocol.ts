@@ -41,7 +41,47 @@ export interface DesktopBridge {
   choose(kind: 'python' | 'workspace' | 'stateDir' | 'configFile'): Promise<string | null>
   request<T = unknown>(request: ApiRequest): Promise<T>
   openLink(href: string): Promise<void>
+  revealPath?(path: string): Promise<void>
+  openPath?(path: string): Promise<void>
+  saveFile?(name: string, data: ArrayBuffer): Promise<boolean>
+  browser?(command: BrowserCommand): Promise<void>
+  onBrowserEvent?(listener: (event: BrowserEvent) => void): void
 }
+export interface Deliverable {
+  id: string
+  session_id: string
+  run_id: string | null
+  name: string
+  kind: string
+  origin: 'deliverable' | string
+  size: number
+  sha256: string
+  created_at: number
+  workspace_path: string | null
+  source_path: string | null
+  root_kind: 'workspace' | 'task' | null
+  tool_call_id: string | null
+  versions: number
+}
+export interface BrowserBounds { x: number; y: number; width: number; height: number }
+export type BrowserCommand =
+  | { action: 'open'; tabId: string; url: string }
+  | { action: 'preview'; tabId: string; path: string; mime?: string; title?: string }
+  | { action: 'navigate'; tabId: string; url: string }
+  | { action: 'back' | 'forward' | 'reload' | 'close' | 'external'; tabId: string }
+  | { action: 'bounds'; tabId: string; bounds: BrowserBounds | null }
+export type BrowserEvent =
+  | {
+      tabId: string
+      type: 'state'
+      url: string
+      title: string
+      loading: boolean
+      canGoBack: boolean
+      canGoForward: boolean
+      error?: string
+    }
+  | { tabId: string; type: 'open-tab'; url: string }
 export interface Session {
   id: string
   title?: string | null

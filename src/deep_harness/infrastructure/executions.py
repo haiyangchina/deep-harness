@@ -184,7 +184,11 @@ class ExecutionLedger:
                                                                    autoescape=True),
                 ).limit(1)
             )
-            if pending_effect is not None or began_finalizing is None:
+            # A budget-stopped run may have run out during exploration, without
+            # ever reaching a finalizing call; it still has confirmed evidence
+            # and a summary-only retry is bounded, read-only and side-effect free.
+            budget_stopped = (admission.result or "").startswith("部分结果 [budget_exhausted]")
+            if pending_effect is not None or (began_finalizing is None and not budget_stopped):
                 raise DomainError("summary_retry_denied", "No safe summary-only retry is available")
             changed = await conn.execute(
                 update(s.admissions)

@@ -1,4 +1,4 @@
-# deep-harness v1.2.1
+# deep-harness v1.2.2
 
 deep-harness 是可在本机或服务器运行的 Python Agent 宿主，提供 CLI、Windows 桌面端、免登录浏览器工作台和 REST/SSE API。CLI 默认使用本机 Ollama 的 `qwen3.5:9b`。各入口复用统一的会话授权、审批、回执和恢复机制。
 
@@ -133,8 +133,8 @@ CLI 回传会话、输入和审批信息。从同一个工作区、状态目录�
 | 类别 | 工具 |
 | --- | --- |
 | 文件读取与检索 | `read`、`list_files`、`read_files`、`search_files`、`symbols`、`repo_map`、`code_navigation`、`context_pack` |
-| 文件写入与编辑 | `write`、`edit`、`apply_patch` |
-| 本机命令 | `bash` |
+| 文件写入与编辑 | `write`、`write_output`、`edit`、`apply_patch` |
+| 本机命令 | `terminal` |
 | 联网研究 | `web_search`、`web_fetch`、`web_extract`、`web_research` |
 | 上下文与任务 | `load_skill`、`task_plan` |
 | 显式扩展 | `save_memory`、`delegate_task`、`check_delegation`、`merge_delegations`、已配置 MCP 工具 |
@@ -143,7 +143,7 @@ CLI 回传会话、输入和审批信息。从同一个工作区、状态目录�
 
 上下文由 `kernel-v3` 策略内核按 L0–L4 压缩漏斗管理：L1 骨架化与 L2 证据账本为请求期投影，L3 整轮归档与 L4 重置在单个事务中持久化 `context_heads` / `context_archives` / `context_compactions`。静态前缀按摘要指纹复用，`context.compact` 事件记录缓存与预算观测。CLI 提供 `context` / `compact` 子命令，REST 提供会话 `context`、`compact`、`continue`、`task` 与 `schedules` 端点。
 
-`read` 返回内容、SHA-256 和行列游标。`write` 覆盖已有文件时须提供基线哈希。`edit` 支持唯一文本匹配并保留其余内容。多文件补丁应用前检查全部基线，逐文件记录写入。`bash` 默认按平台选择 PowerShell 或 Bash，限制时间和输出并清理受管进程树。
+`read` 返回内容、SHA-256 和行列游标。`write_output` 用于生成报告、分析、架构图等交付物：模型只提供语义名称与内容，宿主按 `outputs/<slug>-<YYYYMMDD-HHMMSS>.<ext>` 落盘，文件名由宿主生成时间戳且永不覆盖已有文件，无需 `expected_sha256`（同秒冲突追加 `-2`、`-3`）。`write` 覆盖已有文件时仍须提供基线哈希。`edit` 支持唯一文本匹配并保留其余内容。多文件补丁应用前检查全部基线，逐文件记录写入。`terminal` 不再暴露 shell 选择参数：会话创建时按执行作用域冻结 `ShellContract`（本地 Windows 为 PowerShell 7 或 Windows PowerShell 5.1，本地 POSIX 为 Bash，服务端沙箱始终为 POSIX），并据此生成系统提示、工具描述与执行 argv；失败时对明显的方言错配追加可操作 `hint`。限制时间和输出并清理受管进程树。
 
 联网研究并发检索、去重、补抓正文并返回带来源的证据包。Python 管理权限、时间预算和外层回退，Pi 搜索工作进程管理其供应商路由。默认直接抓取只允许公网地址。抓取证据按不可信内容处理。
 

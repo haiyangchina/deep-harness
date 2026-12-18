@@ -7,6 +7,7 @@ from langgraph.graph import END, START, StateGraph
 
 from deep_harness.domain.identity import fingerprint
 from deep_harness.domain.models import DomainError, ToolCall
+from deep_harness.domain.shell_contract import TERMINAL_TOOL
 from deep_harness.runtime.approval_checkpoint import (
     checkpoint_interrupts,
     interrupt_outcome,
@@ -21,7 +22,11 @@ class VerificationState(TypedDict):
 
 async def verify_coding_task(runtime):
     command = runtime.verification_command
-    if not command or runtime.coding_workspace is None or "bash" not in runtime.session.tools:
+    if (
+        not command
+        or runtime.coding_workspace is None
+        or TERMINAL_TOOL not in runtime.session.tools
+    ):
         return None
 
     claim = runtime.claim
@@ -33,7 +38,7 @@ async def verify_coding_task(runtime):
 
     call = ToolCall(
         "fixed-verification-" + fingerprint(command)[:24],
-        "bash",
+        TERMINAL_TOOL,
         {"command": command, "cwd": ".", "purpose": "verify"},
     )
 

@@ -26,9 +26,11 @@ import {
 import { downloadResource, HttpError, imageResource, newRequestId } from './workspace-api'
 import { AddProject } from './projects'
 import { SessionList, sessionTitle } from './session-list'
-import type { Admission, Message, RunEffect } from './protocol'
+import type { Admission, Deliverable, Message, RunEffect } from './protocol'
+import { initialDock, openArtifactTab, openBrowserTab, restoreDock, setDockWidth, type DockState } from './dock'
+import { DockPanel } from './dock-panel'
+import { RunDeliverables, SessionDeliverables } from './deliverables'
 import { TaskComposer } from './task-composer'
-import { TaskInspector } from './task-inspector'
 import { webResultStatus } from './web-result'
 import { Markdown, readReportText, type ReportText } from './markdown'
 import { appendImages, ImageStrip, stageImages } from './image-input'
@@ -68,7 +70,7 @@ const starters = [
 type Page = 'jobs' | 'chat' | 'capabilities' | 'skills' | 'memories' | 'mcp/tools' | 'settings' | 'bundles'
 
 interface CodingReport extends ReportText {
-  report_status: 'valid' | 'repaired' | 'markdown' | 'unavailable'
+  report_status: 'markdown'
   execution_evidence: {
     files: { path: string; sha256: string }[]
     workspace?: {
@@ -215,12 +217,12 @@ function openMarkdownLink(href: string) {
 }
 
 function RunArtifacts({ runId, status, revision }: { runId: string; status: string; revision?: number }) {
-  const [rows, setRows] = useState<{ id: string; name: string; kind: string }[]>([])
+  const [rows, setRows] = useState<{ id: string; name: string; kind: string; origin?: string }[]>([])
   useEffect(() => {
     if (status !== 'completed') return
     let active = true
     void workspaceApi<typeof rows>(`/runs/${runId}/artifacts`).then(data => {
-      if (active) setRows(data.filter(row => !row.kind.startsWith('image/')))
+      if (active) setRows(data.filter(row => !row.kind.startsWith('image/') && row.origin !== 'deliverable'))
     }).catch(error => { if (active) report(error) })
     return () => { active = false }
   }, [runId, status, revision])
@@ -331,6 +333,13 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
   const [pending, setPending] = useState<{ submission_id: string; text: string; image_ids?: string[]; artifact_ids?: string[] } | null>(null)
   const [images, setImages] = useState<ImageDraft[]>([])
   const [files, setFiles] = useState<File[]>([])
+  const [artifactRefs, setArtifactRefs] = useState<{ id: string; name: string }[]>([])
+  const [deliverables, setDeliverables] = useState<Deliverable[]>([])
+  const [autoOpen, setAutoOpen] = useState(true)
+  const [dock, setDock] = useState<DockState>(() => initialDock())
+  const dockSession = useRef('')
+  const lastAutoEvent = useRef(0)
+  const updateDock = useCallback((updater: (state: DockState) => DockState) => setDock(updater), [])
   const loadImage = useCallback((id: string, full = false) => imageResource(resourcePath(
     `/sessions/${sessionId}/images/${id}${full ? '' : '?thumbnail=true'}`
   )), [sessionId])
@@ -343,11 +352,100 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
     const saved = raw ? JSON.parse(raw) : null
     setPending(saved)
     setFiles([])
+    setArtifactRefs([])
     setImages(saved?.image_ids?.map((id: string) => ({ id })) ?? [])
   }, [sessionId])
   const updateDraft = (value: string) => {
     setDraft(value)
     localStorage.setItem(storageKey('draft', sessionId), value)
+  }
+  useEffect(() => {
+    setDock(restoreDock(sessionId ? localStorage.getItem(storageKey('dock', sessionId)) : null))
+    dockSession.current = ''
+  }, [sessionId])
+  useEffect(() => {
+    if (!sessionId) return
+    if (dockSession.current !== sessionId) {
+      dockSession.current = sessionId
+      return
+    }
+    try {
+      localStorage.setItem(storageKey('dock', sessionId), JSON.stringify(dock))
+    } catch {
+      /* storage is a convenience; dock remains usable without persistence */
+    }
+  }, [dock, sessionId])
+  const latestDeliverableEvent = conversation?.events.findLast(event =>
+    event.type === 'artifact.ready' && event.payload.origin === 'deliverable')
+  const deliverableRevision = latestDeliverableEvent?.seq ?? 0
+  useEffect(() => {
+    lastAutoEvent.current = 0
+    const stored = sessionId ? localStorage.getItem(storageKey('deliverables-autoopen', sessionId)) : null
+    setAutoOpen(stored !== 'off')
+  }, [sessionId])
+  useEffect(() => {
+    if (!sessionId) {
+      setDeliverables([])
+      return
+    }
+    let active = true
+    void workspaceApi<Deliverable[]>(`/sessions/${sessionId}/deliverables`).then(rows => {
+      if (active) setDeliverables(rows)
+    }).catch(error => { if (active) report(error) })
+    return () => { active = false }
+  }, [sessionId, deliverableRevision])
+  useEffect(() => {
+    if (!sessionId || !latestDeliverableEvent) return
+    const seq = latestDeliverableEvent.seq
+    const firstSeen = !lastAutoEvent.current
+    if (seq === lastAutoEvent.current) return
+    lastAutoEvent.current = seq
+    if (!autoOpen) return
+    if (firstSeen) {
+      const latest = $conversation.get()?.status?.latest_admission
+      const currentRun = Boolean(latest) && latest?.id === latestDeliverableEvent.payload.run_id &&
+        ['queued', 'started', 'waiting_approval'].includes(latest?.status ?? '')
+      if (!currentRun) return
+    }
+    const artifactId = latestDeliverableEvent.payload.artifact_id
+    if (typeof artifactId !== 'string') return
+    void workspaceApi<Deliverable[]>(`/sessions/${sessionId}/deliverables`).then(rows => {
+      if ($conversation.get()?.id !== sessionId) return
+      setDeliverables(rows)
+      const row = rows.find(item => item.id === artifactId)
+      if (row) setDock(current => openArtifactTab(current, row))
+    }).catch(report)
+  }, [sessionId, deliverableRevision, autoOpen, latestDeliverableEvent])
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const prompt = (event as CustomEvent<unknown>).detail
+      if (typeof prompt !== 'string' || !prompt.trim()) return
+      setDraft(prompt)
+      if (sessionId) localStorage.setItem(storageKey('draft', sessionId), prompt)
+      requestAnimationFrame(() => {
+        document.querySelector<HTMLTextAreaElement>('textarea[aria-label="任务输入"]')?.focus()
+      })
+    }
+    window.addEventListener('deep-harness:repair-diagram', handler)
+    return () => window.removeEventListener('deep-harness:repair-diagram', handler)
+  }, [sessionId])
+  const openDeliverable = useCallback((row: Deliverable) => {
+    setDock(current => openArtifactTab(current, row))
+  }, [])
+  const openDeliverableInBrowser = useCallback((row: Deliverable) => {
+    if (!row.source_path) return
+    setDock(current => openBrowserTab(current, '', {
+      path: row.source_path!, title: row.name, mime: row.kind
+    }))
+  }, [])
+  const addArtifactRef = useCallback((row: Deliverable) => {
+    setArtifactRefs(previous => previous.length >= 8 || previous.some(item => item.id === row.id)
+      ? previous
+      : [...previous, { id: row.id, name: row.name }])
+  }, [])
+  const toggleAutoOpen = (value: boolean) => {
+    setAutoOpen(value)
+    if (sessionId) localStorage.setItem(storageKey('deliverables-autoopen', sessionId), value ? 'on' : 'off')
   }
   const status = conversation?.status
   const latest = status?.latest_admission
@@ -395,7 +493,7 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
         newSession()
         return
       }
-      if (!pending && !draft.trim() && !images.length) return
+      if (!pending && !draft.trim() && !images.length && !artifactRefs.length) return
       const imageIds = pending ? pending.image_ids : await stageImages(images, async file => {
         const uploaded = await workspaceApi<{ id: string }>(
           `/sessions/${sessionId}/images`, 'POST', undefined,
@@ -403,7 +501,7 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
         )
         return uploaded.id
       }, staged => { if ($conversation.get()?.id === sessionId) setImages(staged) })
-      const artifactIds = pending?.artifact_ids ?? []
+      const artifactIds = pending?.artifact_ids ?? artifactRefs.map(item => item.id)
       if (!pending) for (const file of files) {
         const uploaded = await workspaceApi<{ id: string }>(
           `/sessions/${sessionId}/attachments`, 'POST', undefined,
@@ -436,6 +534,7 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
         setPending(null)
         setImages([])
         setFiles([])
+        setArtifactRefs([])
         setDraft('')
       }
       await refreshConversation()
@@ -458,8 +557,9 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
   useEffect(() => {
     if (conversation && follow.current) tail.current?.scrollIntoView({ block: 'end' })
   }, [conversation?.messages.length, deltas])
+  const runDeliverables = latest ? deliverables.filter(row => row.run_id === latest.id) : []
   return (
-    <div className="workspace">
+    <div className="workspace" style={{ gridTemplateColumns: `minmax(0, 1fr) ${dock.width}px` }}>
       <main className="chat">
         <header className="chat-header">
           <div>
@@ -522,6 +622,11 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
               })
             }}>加载更早的消息</button>
           )}
+          {sessionId && deliverables.length > 0 && (
+            <SessionDeliverables rows={deliverables} onOpen={openDeliverable}
+              onOpenBrowser={openDeliverableInBrowser} onAdd={addArtifactRef}
+              autoOpen={autoOpen} onToggleAuto={toggleAutoOpen} />
+          )}
           {conversation?.messages
             .filter(message => message.image_ids?.length || (message.content !== '' && message.content !== null))
             .map((message, index) => {
@@ -564,8 +669,6 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
             <article className="message assistant">
               <div className="message-role">编码执行结果</div>
               <div className="message-content">
-                {taskReport.report_status === 'unavailable' && <p>未取得可用答复。以下为执行证据。</p>}
-                {taskReport.report_status === 'markdown' && <p>已保留模型答复。验收与变更以执行记录为准。</p>}
                 <ReportBody body={taskReport} />
                 {taskReport.execution_evidence.verification && (
                   <p>
@@ -672,6 +775,9 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
                 ? ` 差异字段 ${status.runtime.changed_fields.join('、')}` : ''}
             </p>
           )}
+          {latest && runDeliverables.length > 0 && <RunDeliverables rows={runDeliverables}
+            onOpen={openDeliverable} onOpenBrowser={openDeliverableInBrowser}
+            onAdd={addArtifactRef} />}
           {latest && <RunArtifacts key={latest.id} runId={latest.id} status={latest.status}
             revision={conversation?.events.findLast(event =>
               event.type === 'artifact.ready' && event.payload.run_id === latest.id)?.seq} />}
@@ -744,10 +850,13 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
             imagesDisabled={imagesDisabled} addImages={files => addImages(files.map(file => ({ file })))}
             removeImage={index => setImages(rows => rows.filter((_, position) => position !== index))}
             files={files} setFiles={setFiles}
+            artifactRefs={artifactRefs}
+            removeArtifactRef={id => setArtifactRefs(rows => rows.filter(item => item.id !== id))}
           />
         )}
       </main>
-      <TaskInspector />
+      <DockPanel sessionId={sessionId} state={dock} onChange={updateDock}
+        deliverables={deliverables} onAddToConversation={addArtifactRef} />
     </div>
   )
 }

@@ -1,4 +1,32 @@
-# v1.2.1 开发状态
+# v1.2.2 开发状态
+
+## 跨平台终端契约（v1.2.2）
+
+- 工具 `bash` 整体更名为 `terminal`，移除模型可见的 `shell` 参数与 `auto` 推导；新增 `domain/shell_contract.py` 的 `ShellContract` 唯一事实源，按执行作用域（非宿主 OS）解析：本地 Windows 优先 `pwsh`（PowerShell 7，支持 `&&`/`||`）否则 Windows PowerShell 5.1（禁用 `&&`/`||`），本地 POSIX 使用 `bash`/`sh`，服务端沙箱即使宿主为 Windows 也固定 POSIX。
+- 会话快照（`SNAPSHOT_VERSION=6`、`CAPABILITY_VERSION=6`）冻结 `shell_contract`；同一契约生成 `terminal` 工具描述、系统提示、执行 argv（`TerminalArgs`）与失败 hint。明显方言错配（如 PowerShell 下 `grep/find`、PS5.1 下 `&&`、POSIX 下 PowerShell cmdlet）且退出码非零时，在结果 JSON 追加 `hint` 字段；不自动改写、不自动重试。按要求不做历史会话与旧数据兼容：旧快照版本会被 `validate` 拒绝并要求新建会话。
+- 验证：新增 `tests/test_shell_contract.py`（覆盖解析优先级、沙箱固定 POSIX、guidance 方言差异、工具 schema 无 `shell` 属性、`mismatch_hint` 中英文/PS5.1 `&&`/POSIX 判定、deep 系统提示与快照契约一致、失败结果携带 `hint`）；既有测试同步改名与契约参数。Python `scripts/run_tests.sh` 569 passed / 3 skipped（3 项显式 Docker smoke），`ruff check src tests scripts` 通过。桌面端未引用被移除的 `bash` 工具名，无需改动。
+
+## 生成文件输出目录与时间戳命名（v1.2.2）
+
+- 生成类交付物统一落到工作区 `outputs/`（`outputs.directory` 可配置，必须为工作区相对路径），文件名由宿主生成 `outputs/<slug>-<YYYYMMDD-HHMMSS>.<ext>`（时间戳格式与 `local`/IANA 时区可配置），同秒同名冲突依次追加 `-2`、`-3`（`outputs.collision_limit`），通过 `O_EXCL` 占位避免并发覆盖。
+- 新增工具 `write_output(name, content)`：模型只提供语义名称与内容，不接受目录、时间戳或哈希；宿主完成目录解析、slug 清洗（NFKC、去路径与非法字符、截断 `outputs.max_slug_chars`、空名回落 `output`）、扩展名白名单（`.md .markdown .html .htm .svg .txt .json .csv`，默认 `.md`）并原子写入，返回与 `write` 同构的 `path`/`sha256`/`bytes_written`。该工具永不覆盖已有文件，不需要 `expected_sha256`，从根上避免 `file_conflict`。
+- 生成文件与代码编辑分流：报告/分析/架构图/导出一律走 `write_output`；项目源码、配置、用户明确指定的已有路径仍走 `write`/`edit`/`apply_patch`（覆盖规则不变）。`write_output` 纳入 `PROJECT_WRITERS`、`MUTATING_TOOLS`、`CORE_TOOLS`、`ALL_BUILTIN_TOOLS`（23 项）、权限 `file_write:workspace`、交付守卫 `_WRITE_TOOLS`、交付物登记与证据/上下文事实提取；`outputs/` 默认加入递归枚举与搜索跳过目录，显式 `read` 仍可访问。
+- 提示词 `DELIVERABLE_GUIDE`、`PROJECT_PROMPT`、`_DELIVERABLE_REMINDER` 与各 harness 指南统一改为调用 `write_output`，并要求回复使用工具返回的相对路径。`CAPABILITY_VERSION` 与 `SNAPSHOT_VERSION` 由 6 升至 7，旧会话快照被拒绝，需新建会话。
+- 新增 `tests/test_outputs.py`（slug/文件名清洗、时间戳注入、路径穿越、同秒冲突、参数拒绝、权限分类、网关执行并登记 deliverable）。验证：Python `scripts/run_tests.sh` 582 passed / 3 skipped（3 项显式 Docker smoke），`ruff check src tests scripts` 通过。桌面端无需改动。
+
+## 产物预览、Mermaid 图表与内置浏览器（v1.2.2）
+
+- 模型仍只通过 `write_output`（或显式路径的 `write`/`edit`/`apply_patch`）写文件一次；宿主在 `ToolGateway.execute` 的工具租约内调用 `MarkdownDeliveries.capture`，按结果 JSON 的路径与 SHA-256 核对文件后复制到 artifact 存储，登记为 `origin = 'deliverable'`。交付登记不修改工具结果；任何登记失败只记录警告。支持 `.md/.markdown/.html/.htm/.svg/.txt/.json/.csv`，超限、非 UTF-8、含 NUL、工作区外文件忽略。
+- `artifacts` 表新增 `origin`、`workspace_path`、`source_path`、`root_kind`、`tool_call_id`，并增加仅针对 `origin = 'deliverable'` 的部分唯一索引 `(run_id, tool_call_id, workspace_path)`；同一工具调用重复登记幂等回查，重试不会重复计数。旧结构 `artifacts` 表在启动时以 `artifact_schema` 拒绝并要求新状态目录（本轮不做历史兼容或迁移）。
+- 新增 `GET /api/v1/workspaces/{workspace}/sessions/{id}/deliverables` 与 `GET .../deliverables/{artifact_id}/raw`。raw 端点仅接受 deliverable 文本产物，固定返回 `text/plain; charset=utf-8`，附带 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 与 `Content-Disposition: inline`，不开 HTML MIME，避免 API 源上的存储型脚本执行；下载原件仍走已有 `/artifacts/{id}`。`deliverables` 按 `created_at DESC, rowid DESC` 返回（同秒多版本按写入顺序稳定），并附路径级 `versions` 计数。
+- 提示词在项目提示与显式写入工具的会话中追加交付约定：用户要求保存 Markdown 时用 `write` 写完整内容到指定路径（未指定则工作区根目录的主题 `.md`），回复仅给摘要与相对路径；图表优先 Mermaid 围栏；交互页面写单文件 HTML；未成功不得声称保存。Web 会话默认 prompt 改为 `PROJECT_PROMPT`。
+- 桌面工作台右侧升级为多标签 Dock（任务 / 产物 / 内置浏览器 / 新标签页），宽度 320–720 可拖拽、按会话持久化；会话级“产出文件”折叠条、每轮产出卡片、同路径历史版本下拉切换、`artifact_ids` 引用到下一轮对话、复制路径/另存为/在文件夹中显示/默认应用打开/添加到对话、新产物自动打开标签开关（按会话记忆）。
+- `Markdown` 接管 ` ```mermaid ` 围栏为图卡：按需动态加载独立构建的 `diagram.js`（mermaid 11 + DOMPurify，`securityLevel: 'strict'`、`htmlLabels: false`，SVG 清洗），Electron 与 Web 构建共用 `web_static/diagram.js`；提供复制源码、下载 SVG/.mmd、语法错误时重试或把源码与错误交给助手修复。桌面与 Web 的 `index.html` 增加 `frame-src 'self' blob:`。
+- 修正 Mermaid 图卡显示：不再自定义 DOMPurify 的 `ALLOWED_URI_REGEXP`——该选项也会作用于 SVG 几何属性，清除 `width`/`height`/`viewBox`/`x`/`y`，导致图被压成默认 300×150、只露出一条线；现保留默认 URI 过滤（配合页面 CSP 阻止远程资源）。mermaid 启用 `suppressErrorRendering` 并在渲染异常后清理临时节点，语法错误只显示在图卡内（含“让助手修复此图”），不再向 `document.body` 追加 `Syntax error in text` 错误图。提示词补充 Mermaid 语法约束（闭合 subgraph/alt/erDiagram 实体花括号、含标点的标签加引号）。真实 Electron 复现验证：合法图的 SVG 保留 `viewBox` 并按比例显示，错误图不再残留 DOM 节点。
+- HTML/SVG 产物在侧栏内用 `sandbox` iframe 预览：默认不启用脚本，点击“运行交互”才加 `allow-scripts`，始终无 `allow-same-origin`，文档内注入禁止连接与表单的 CSP。**已知限制**：srcdoc iframe 会继承宿主页面 CSP（桌面 `script-src 'self'`、Web 响应 CSP），因此内联脚本在侧栏内仍可能被宿主 CSP 拦截；需要完整交互时使用桌面内置浏览器打开该 HTML 文件。此项尚未做跨平台真实浏览器验收。
+- Electron 主进程新增受限 IPC：`reveal-path`/`open-path`（`realpath` 必须位于已登记项目工作区或状态目录内、普通文件，打开仅允许 `.md/.markdown/.txt/.html/.htm/.svg/.json/.csv/.png/.jpg/.jpeg/.webp/.pdf`，拒绝脚本与可执行扩展名）、`save-file`（文件名净化、≤8MB、系统另存为对话框）、`browser`（每个标签一个 `WebContentsView`：`sandbox: true`、`contextIsolation: true`、无 preload、独立 `persist:harness-browser` 分区，拒绝权限请求与下载，`window.open` 仅 http/https 转新标签，地址栏仅接受并规范化 http/https，本地预览仅 HTML/SVG 且走工作区内路径白名单）。`routes.ts` 与 `runtime.ts` 的 GET/二进制白名单同步加入交付物路由。
+- 分析/架构/图表类请求的交付守卫：`unified` 不再把要求架构图或文档输出的请求降为只读焦点集；在 `loops.deliverable_write_after_batches`（默认 2）批探索后若尚未写出交付物，宿主仅向模型提供 `write` 与 `project_instructions`（后者满足项目指令前置校验），追加“必须写 Markdown + Mermaid”的即时提醒，并在工具层拒绝其它读取调用（`deliverable_write_required`），避免小模型分页读取触发提前收尾而只留下简短 JSON。即使仍进入无工具收尾，系统提示也会要求把 Mermaid 图放进 `summary`。`loops.deliverable_no_progress_threshold` （12）与 `loops.deliverable_repeated_read_threshold`（8）允许文档任务读够证据。真实 Ollama `qwen3.5:9b` 验证：`详细分析项目，给出项目的整体架构` 生成含 3 个 Mermaid 图的 `PROJECT_ARCHITECTURE.md`（deliverable 已登记）。
+- 验证：`desktop npm run typecheck` 通过；`desktop npm test` 20 项中 13 通过、7 项需真实后端/Electron 跳过（新增 `tests/dock.test.ts` 与 Mermaid 围栏 SSR 断言）；`npm run build` 产出 `app.js`、`diagram.js`、`main.cjs`、`preload.cjs` 并复制到 `web_static`。Python `scripts/run_tests.sh` 537 passed / 3 skipped（3 项显式 Docker smoke；新增交付守卫与架构请求集成测试），`ruff check src tests` 通过。真实 Electron 窗口内的内置浏览器、另存为与路径授权仅完成类型检查与构建，未进行本机 GUI 手工验收。
 
 ## Coding Agent 优化
 
@@ -42,7 +70,7 @@
 - Web 服务使用同源 REST/SSE 和 SQLite，并行客户端共享实例状态。默认回环，限制 Host、跨站状态变更与上传大小。原本的本机接口仍由 Electron 或 CLI 提供。
 - 共享 LangChain 工厂接入 Ollama、DeepSeek 和标准兼容端点。会话保存模型 ID、配置修订和能力约束。千问使用其 OpenAI-compatible 端点。真实云模型测试取决于供应商密钥与可用性。
 - Ollama 默认 `keep_alive = 30m`（`server.yaml` 的 `model.keep_alive`），通过 ChatOllama 转发到 `/api/chat`，让本地模型在轮次间保持驻留，避免默认约 5 分钟空闲卸载后的多秒重载。可用 `[model] keep_alive` 覆盖（如 `-1` 常驻）；该值仅为驻留性能参数，不计入模型配置修订，调整它不会使已有模型回执失效。
-- 单次工具 await 有独立上限 `execution.tool_execution_timeout_seconds`（默认 150 秒，高于单条 bash 的 120 秒上限），避免某个工具挂起时耗尽整轮 600 秒墙钟预算。派发后的只读工具超时返回错误结果（可重试），变更类/MCP 工具超时转为 `unknown_effect`（须人工对账，绝不自动重试）。模型边界（含共享并发信号量的等待与报告修复）同样纳入 `request_timeout` 保护，防止信号量持有者失联时后续模型调用静默挂起。工具派发/完成会写 `tool.started`/`tool.completed` 进度事件，活动流实时显示执行中的工具，不再出现长时间空白。
+- 单次工具 await 有独立上限 `execution.tool_execution_timeout_seconds`（默认 150 秒，高于单条 bash 的 120 秒上限），避免某个工具挂起时耗尽整轮墙钟预算。派发后的只读工具超时返回错误结果（可重试），变更类/MCP 工具超时转为 `unknown_effect`（须人工对账，绝不自动重试）。模型边界（含共享并发信号量的等待与报告修复）同样纳入 `request_timeout` 保护，防止信号量持有者失联时后续模型调用静默挂起。工具派发/完成会写 `tool.started`/`tool.completed` 进度事件，活动流实时显示执行中的工具，不再出现长时间空白。
 - 工作流复用现有长任务及阶段台账，实现顺序 agent、verify、tool 步骤。配置的写工具在实际派发前审批，未知结果可查询外部状态并人工对账。附件、结果及沙箱差异可按 ID 下载。
 - Web 编码会话为任务保留受管文件副本。Docker 命令及 Web 开发进程只挂载该副本，均禁用网络并限制资源。重启后可重新挂载任务副本，遗留进程由实例检查和清理，结果未知的进程不会自动重启。Web 可下载编码 diff 和变更包。
 - 服务器首版支持单 worker。配置由运维维护，工作流采用静态顺序定义，文件产物采用本地状态卷。
@@ -275,3 +303,110 @@ A2A 外部 Agent 协作、多模型智能路由与提示缓存尚未实现（本
 - `hybrid` 摘要依赖模型调用，离线回归仅覆盖确定性的 `extractive` 默认路径与失败回退。
 - 旧状态目录不提供迁移工具，需新建状态目录；工作区索引不进入归档，恢复后按需重建。
 - 调度循环在单 worker 进程内运行；多实例/高可用调度未实现，仍按单实例状态卷边界交付。
+
+## v1.2.2 budget_exhausted 复发修复（预测式预算预留与最终答复不可撤销）
+
+桌面端一次「全面分析项目，绘制出项目的架构图」运行再次以 `部分结果 [budget_exhausted]。未生成完整答复。` 结束（admission `491bdbaa-3fde-4bfa-99a8-28ec0a80354a`）。终态 541 passed / 3 skipped（3 项显式 Docker smoke），ruff 全绿。版本号保持 v1.2.2。
+
+### 现场数据与根因
+
+- 共 11 次模型调用，前 10 次累计 84,242 tokens；`execution.max_run_tokens=100000`、`finalization.budget_ratio=0.85` 的收尾触发线为 85,000，仅差 758 tokens 未触发。
+- 第 11 次调用输入 16,937 + 输出 285 = 17,222 tokens，模型返回无工具调用的完整最终答复并已写入 `message.committed` / `model_receipts`；随后的硬检查 `post_totals > max_run_tokens`（101,464 > 100,000）抛出 `budget_exhausted`，`deep.run()` 转为 `partial_coding_result("budget_exhausted")` → `interrupted`，已落库的最终答复被丢弃。
+- 上轮修复只豁免 `closing=True` 的收尾调用，但固定 85% 比例预留的余量（15,000）小于一次全上下文调用的真实成本（约 17,000），穿越硬上限的那次调用必然以 `closing=False` 执行并命中事后检查；Standard 的 `_should_finalize` / `_model` 存在同样缺口。
+- 桌面「仅重试汇总」虽对该结果显示，但 `claim_summary_retry` 要求存在 `phase=finalizing` 事件；探索阶段耗尽预算的运行没有该事件，点击会被 `summary_retry_denied` 拒绝。
+
+### 修改
+
+- **最终答复不可撤销**：`runtime/guard.py` 在提交回执前按 `totals + 本次 usage` 判断越界；无工具调用的最终答复即使越界也照常提交并完成（Deep 与 Standard 一致），只有仍要调用工具的响应受硬预算约束。
+- **预测式预算预留**：`runtime/inference.py` 新增 `last_call_tokens()`（按 rowid 取该 admission 最近一次 `kind=main` 回执的总 token）；Deep `HarnessGuardMiddleware._call` 与 Standard `_should_finalize` 在调用前判断 `total_tokens + last_call_tokens >= max_run_tokens`，命中即进入有界收尾（无工具、`finalization_output_tokens`、`finalization_timeout_seconds`、豁免预算）。`finalization.budget_ratio` 改读配置，不再硬编码 0.85。
+- **越界工具批次兜底**：探索调用若仍低估而越界且带工具调用，Deep 不提交、不执行该批次，直接转入有界收尾，运行仍以 `completed` 结束。
+- **恢复路径对齐**：`infrastructure/executions.py::claim_summary_retry` 对 `部分结果 [budget_exhausted]` 不再要求 finalizing 事件（仍要求无 dispatched effect，证据校验保留）。
+- 新增 4 项回归：无工具最终答复越界仍完成（30+80/100 复现现场）、预留触发提前收尾（40+40+预留）、越界工具批次不执行改收尾、`[budget_exhausted]` 无 finalizing 事件也可仅重试汇总。
+
+### Parity 缺口
+
+- Standard 对带工具调用的越界批次仍以 `budget_exhausted` 中断（预测预留已使其罕见）；统一编码任务实际走 Deep 引擎。
+- 预算仍按累计 input+output 计费式统计；本地 Ollama 每轮重发上下文，`max_run_tokens=100000` 约够 8–11 次正常调用，需要更长探索时上调该值或接受收尾摘要。
+- 修改仅影响新运行；已中断的旧运行可点「仅重试汇总」恢复为完成，或新建会话；桌面端需重启以加载新代码。
+
+## v1.2.2 运行预算对齐主流 Agent（token 不设限 + 单次输出与工具输出上限）
+
+按上一轮全网调研结论一次性落盘：`max_run_tokens` 改为「0 = 不限」，`max_model_calls=500`，补上单次调用 `num_predict` 与工具输出落盘阈值，并同步放大本地超时/墙钟。终态 546 passed / 3 skipped（显式 Docker smoke），ruff 全绿。版本号保持 v1.2.2。
+
+### `server.yaml` 新默认值
+
+| 配置项 | 旧值 | 新值 |
+|---|---|---|
+| `execution.max_run_tokens` | 100000 | **0（不限）**，`max_run_tokens_min` 同步为 0 |
+| `execution.max_model_calls` / `_max` | 16 / 128 | **500 / 1024** |
+| `execution.max_tool_calls` | 64 | **512** |
+| `execution.wall_seconds` / `_max` | 600 / 3600 | **7200 / 28800** |
+| `job_budget` wall / model / tool / tokens | 1800 / 48 / 192 / 300000 | **14400 / 500 / 512 / 0**（`max_run_tokens_min: 0`） |
+| `model.request_timeout_seconds` | 180 | **420**（450–600 见客户 CPU 场景可调） |
+| `model.context_window_tokens` | 32768 | **40960**（与 8K 输出预留配套，保持 ~32K 输入上限） |
+| `model.context_output_reserve_tokens` | 2048 | **8192** |
+| `model.max_output_tokens` | 无 | **8192**（min 256 / max 65536，映射 Ollama `num_predict`） |
+| `harness_report.finalization_timeout_seconds` | 45 | **120** |
+| `tools.output_spill_bytes` / preview | 无 | **32768** / head 8192 + tail 2048 字符 |
+
+`execution.tool_execution_timeout_seconds` 保持 150 不变（单次工具 await 上限，不随墙钟放大）。
+
+### 代码改动
+
+- **0 = 不限的语义**：`runtime/guard.py`、`runtime/standard.py`、`runtime/inference.py`、`runtime/continuation.py` 中所有累计 token 熔断（85% 触发、预测预留、调用前/后硬检查）在 `max_run_tokens == 0` 时跳过；Deep/Standard 的运行仍受 `max_model_calls`、`wall_seconds`、循环检测、上下文压缩和单次输出上限约束。
+- **任务预算**：`application/jobs.py` 的 `JobBudget.max_run_tokens` 允许 0；`validate_plan` 不再把 0 视为「分不到每个阶段」；`attempt_limits` 对 0 透传为不限（应用宿主机限制），并对正数 `max_run_tokens` 仍按阶段拆分并取 `min(共享上限, 份额, 剩余)`。
+- **单次输出上限**：`ModelSettings` 新增 `max_output_tokens`；`runtime/models.py::ollama_model` 传入 `ChatOllama(num_predict=max_output_tokens)` 并记录到模型 identity；`application/instance_config.py` 的实例模型默认窗口/超时改读 `server.yaml`。
+- **工具输出落盘**：`ToolGateway.execute` 在结果超过 `tools.output_spill_bytes` 时把完整输出发布为 artifact（`origin=result`，`text/plain`），模型只收到头/尾预览与 artifact id。JSON 对象结果走结构化裁剪（保留 `path`/`sha256`/`exit_code` 等字段，只截断超长字符串），`coding_evidence`、guard 的 bash 摘要等解析路径不受影响；artifact 存储不可用时退化为纯文本预览并标注未持久化。
+- **测试**：`test_model_config.py` 断言新默认值与 `num_predict`；`test_coding_budget_finalization.py` 新增 `max_run_tokens=0` 下百万 token 探索不触发收尾；新增 `test_tool_output_spill.py` 覆盖 JSON 结构保留与纯文本头尾预览两种落盘路径；更新 `test_context_budget.py` 的输出预留断言。
+
+### Parity / 运维提示
+
+- 旧会话的 `runtime` 快照里保存着创建时的 `model` identity（不含 `max_output_tokens`）与旧 `execution` 快照；正在进行的旧会话需新建，或重启桌面端后新开会话使用新值。
+- 本地 Ollama 的 420s 请求超时是整次 prefill+decode 的上限；若机器为纯 CPU 或模型部分 offload 导致 8K 输出超过 420s，可在 `server.yaml` 调高到 600（上限 `request_timeout_seconds_max: 1800`）。
+- `max_run_tokens=0` 时真正节流的是 `wall_seconds=7200`（约 120–240 次实测调用）与 `max_model_calls=500`；云端付费模型建议改回正整数作为成本熔断。
+
+## v1.2.2 编码任务无结论修复（Markdown 最终答复 + 收尾保留上下文 + 移除交付物硬门）
+
+桌面端一次「全面分析项目，绘制出项目的架构图」在 52 秒、6 次模型调用后以「未取得可用答复」结束（会话 `c66f9f6e-1156-423f-9d72-68bd4d6c060f`）。不考虑旧会话兼容，按主流 Agent 的做法重做最终答复与收尾链路。终态 554 passed / 3 skipped（显式 Docker smoke），ruff 全绿；桌面 `npm run build`、`npm run typecheck`、`npm test`（13 passed / 7 skipped）均通过。版本号保持 v1.2.2。
+
+### 根因（三处叠加）
+
+1. `guard.py` 的 `deliverable_write_required` 硬门在 `awrap_tool_call` 中拒绝读取，且 `exploration_batches` 把正在执行的当前 AI 消息也算成已完成批次，导致「列目录后的第一次 `read_files`」就被拒；错误提示又引导模型调用需逐次审批的 `project_instructions`，模型在 `list_files`/`project_instructions` 之间反复重试，3 次后触发 `path_oscillation` 强制收尾。
+2. 收尾调用把完整对话替换成 9K 证据片段并把 Ollama 输出硬压到 `finalization_output_tokens=640`；模型生成的「summary + mermaid + evidence」JSON 在 `eval_count=640, done_reason=length` 处被截断。
+3. `coding_report_body` 对解析失败的 ` ```json ` 直接清空，产出 `"Coding report could not be formatted."` / `unavailable`，已生成的架构结论被整体丢弃。
+
+### 修改
+
+- **最终答复改为 Markdown**：`runtime/harnesses.py` 的 `coding`/`unified` GUIDES 删除 JSON 信封与示例，改为自然语言 Markdown（图表请求包含 fenced mermaid，引用实际读取的路径）；`coding_report_body` 仅做长度有界截断，不再解析或清空 JSON；`deep.py::_coding_report` 直接以模型正文为 `summary`，`evidence` 由实际 reads 回执生成，`changes` 取工作区 diff，`tests` 取命令回执，`limitations` 由运行时验收状态生成，正文为空时用 `project_facts` 兜底，`report_status` 恒为 `markdown`。`research`/`research_web` 的严格 JSON 契约保持不变。
+- **收尾调用共享正常上下文与额度**：`guard.py::finalization_instruction` 取代 `finalization_messages` 的证据摘要；`_finalize_call` 保留已投影的完整对话并追加一条收尾指令，`tools=[]`，删除 `num_predict=640` 覆盖，沿用 `model.max_output_tokens=8192`；`harness_report.finalization_timeout_seconds` 120 → **420**，删除 `harness_report.finalization_output_tokens`（`context.py` 不再保留 640 fallback）。响应 `done_reason`/`finish_reason == "length"` 时保留正文并写入 `response_metadata.harness_truncated=true`。`deep.py::retry_summary` 复用同一收尾指令，经 `ContextProjector` 投影完整历史后调用模型。
+- **移除交付物硬门**：删除 `awrap_tool_call` 的拒绝与 `_call` 的工具收窄；`exploration_batches` 只统计已有 ToolMessage 的已完成批次；达到 `loops.deliverable_write_after_batches` 后仅在系统提示追加一次非阻塞 `DELIVERABLE_REMINDER`（不隐藏工具、不强制写文件），真正的循环由现有 loop 检测与有界收尾处理。
+- **项目指令审批复用**：`capabilities.py` 新增只读作用域 `instructions:workspace`（包含在 `file_operations` 与 `READ_ONLY_SCOPES`，`ask`/`auto` 均为 `per_round` 且加入 `REUSABLE_SCOPES`）；`permissions.py::classify` 将工作区内的 `project_instructions` 归入该作用域，工作区外仍归 `outside:workspace`，同一 admission 的后续读取不再重复弹窗。
+- **桌面端**：删除「已保留模型答复」「未取得可用答复」两条降级提示分支，`CodingReport.report_status` 收敛为 `'markdown'`；重新构建 `desktop/dist` 与 `src/deep_harness/transports/web_static`。
+- **清理**：移除不再使用的 `is_observed_reference`、`coding_tool_excerpt` 等死代码。
+
+### 测试
+
+- 新增/更新：列目录后紧接 `read_files` 正常执行且带 mermaid 的 Markdown 答复以 `markdown` 状态完成；截断响应（`done_reason=length`）保留正文并记录 `harness_truncated`；收尾调用保留完整工具上下文并追加指令；`project_instructions` 同一 admission 第二次读取复用批准；`exploration_batches` 不计正在执行的当前消息；审批作用域矩阵与配置默认值断言。
+- 旧行为断言更新：coding 报告 `unavailable` → `markdown`、运行时证据 source 带行范围、架构请求不再断言工具收窄为 `["write"]`。
+
+### 运维提示
+
+- 运行快照中的 `harness_contract` 指纹因 GUIDES 变化而更新，旧会话需新建（已按需求不考虑旧会话兼容）；重启桌面端加载新 Python 与服务端配置。
+- 收尾调用现在与普通调用共用 420s 超时与 8K 输出上限；若本地纯 CPU 仍超时，可继续调高 `model.request_timeout_seconds` 与 `harness_report.finalization_timeout_seconds`。
+
+## v1.2.2 移除 project_instructions 专用工具，改为自动加载项目指令
+
+按“读取项目是通用能力，不应是单独工具”的结论重构：删除 `project_instructions` 工具、`instructions:workspace` 权限作用域和 `project_instructions_required` 写入硬门；每个 admission 构造运行时自动把工作区根 `AGENTS.md` 注入系统提示词，嵌套目录指令由通用 `read_files` 按需读取。`CAPABILITY_VERSION` 4 → 5。终态 558 passed / 3 skipped，ruff 全绿；桌面 `npm run typecheck`、`npm test`（13 passed / 7 skipped）、`npm run build` 通过。版本号保持 v1.2.2。
+
+### 实现细节
+
+- **新模块** `application/project_instructions.py`：迁入原 `instruction_paths`/`instruction_version`；`load_project_instructions` 按 `workspace.project_instructions_max_chars`（`server.yaml`，默认 24000）有界读取，UTF-8 解码失败/越界/读取期间变化会跳过并告警，不阻塞 session；超上限截断并标记 `incomplete`；返回指令 digest 与版本快照。`render_project_instructions` 生成带来源/版本/“从属于用户与宿主权限”声明的系统提示词章节；`with_project_instructions` 将其追加到运行时系统提示词。
+- **运行时**：`runtime/deep.py` 在 `__init__` 生成 `prompt = with_project_instructions(system_prompt_for(...), workspace, gateway.path)`，子代理运行时自动继承同一加载逻辑；删除 `_require_project_instructions` 与 `write/edit/apply_patch` 调用点；`runtime/standard.py` 构造 `self.system_prompt` 并用于投影；`runtime/inference.py` 新增 `_system_prompt(runtime)`，优先使用 `runtime.system_prompt`（deep/standard 共用），避免 `Inference` 绕过自动注入。指令位于 system prompt，不进入消息投影，`context.compacted` 后仍保留；下一 admission 重新读取最新版本。
+- **工具/权限清理**：`tools.py`、`workspace.py`、`domain/plan.py`、`capabilities.py` 移除 `project_instructions` 参数模型、描述、分发、只读/编码工具集合与 `SCOPE_INSTRUCTIONS`；`permissions.py` 移除专用分类分支，并从 `SENSITIVE_NAMES` 去掉 `agents.md`/`claude.md`，使通用 `read_files` 读指令文件归普通 `file_read:workspace` 免受审批；`.env`/密钥/`.git` 等敏感边界保持不变。
+- **提示词**：`workspace.py::PROJECT_PROMPT` 说明根项目指令已自动加载，进入子目录时用 `read_files` 查看适用的 `AGENTS.md`；`deep.py` 的 apply_patch/verify 说明改为按 coding-like harness 附加，不再依赖已删除工具。
+- **兼容性**：能力清单与工具集变化使旧会话快照不兼容，按既有策略需新建会话；无数据库 schema 变更。
+
+### 测试
+
+- 新增 `tests/test_project_instructions.py`：deep/standard 运行时自动注入根指令且不含嵌套指令；不调用专用工具直接 `write` 分析 Markdown 成功；嵌套 `AGENTS.md` 可经 `read_files` 读取；下一 admission 重新加载更新的指令；`context.compacted` 后指令仍在 system prompt；超限截断/非 UTF-8/缺失文件降级不阻塞；祖先顺序；缺失指令保持 prompt 不变。
+- 删除旧 `project_instructions` 审批与硬门测试；更新 `test_approval_reuse.py`（`AGENTS.md` 读取归 `file_read:workspace`、移除 `instructions:workspace`）、`test_capabilities.py`（工具集合 22 个、`ALL_BUILTIN_TOOLS == TOOL_ARGUMENTS`）。

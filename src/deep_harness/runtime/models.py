@@ -294,6 +294,7 @@ def ollama_model(
     base_url: str,
     request_timeout: float = number("model.request_timeout_seconds"),
     context_window_tokens: int = number("model.context_window_tokens"),
+    max_output_tokens: int = number("model.max_output_tokens"),
     reasoning: bool = False,
     keep_alive: int | str | None = setting("model.keep_alive"),
 ):
@@ -317,6 +318,9 @@ def ollama_model(
             base_url=base_url,
             temperature=0,
             num_ctx=context_window_tokens,
+            # Provider-level output cap for a single call. Without it the model
+            # could emit up to the remaining context window in one turn.
+            num_predict=max_output_tokens,
             client_kwargs=client_kwargs,
             reasoning=reasoning,
             keep_alive=keep_alive,
@@ -328,6 +332,7 @@ def ollama_model(
             "endpoint_hash": fingerprint(base_url),
             "temperature": 0,
             "context_window_tokens": context_window_tokens,
+            "max_output_tokens": max_output_tokens,
             "reasoning": reasoning,
         },
     )

@@ -31,6 +31,15 @@ test('Markdown permits HTTP links and drops raw HTML, URL schemes and remote ima
   assert.equal(webLink('https://user:pass@example.com/'), undefined)
 })
 
+test('mermaid fences render as diagram cards before client-side rendering', () => {
+  const text = ['```mermaid', 'graph TD', '  A[开始] --> B[结束]', '```'].join('\n')
+  const html = renderToStaticMarkup(createElement(Markdown, { text }))
+  assert.match(html, /class="mermaid-card"/)
+  assert.match(html, /Mermaid 图表/)
+  assert.match(html, /正在渲染图表/)
+  assert.doesNotMatch(html, /language-mermaid/)
+})
+
 test('only report-shaped JSON becomes a report, including older fenced replies', () => {
   const body = {
     summary: 'Overview with `code`',

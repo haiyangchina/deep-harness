@@ -16,51 +16,81 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from deep_harness.application.process_environment import command_environment
 from deep_harness.domain.models import DomainError
+from deep_harness.domain.shell_contract import SANDBOX_SHELL, ShellContract
 from deep_harness.infrastructure.windows_job import WindowsJob
 from deep_harness.server_config import number
 
 
-class BashArgs(BaseModel):
+class TerminalArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     command: str = Field(min_length=1, max_length=number("shell.command_max_length"))
     cwd: str = Field(default=".", min_length=1)
     timeout_seconds: float = Field(
         default=number("shell.timeout_seconds"), ge=1, le=number("shell.timeout_seconds_max")
     )
-    shell: Literal["auto", "bash", "powershell"] = "auto"
     purpose: Literal["general", "reproduce", "verify"] = Field(
         default="general",
         description="Use reproduce for baseline tests and verify for tests after changes.",
     )
 
 
-def shell_kind(kind):
-    return ("powershell" if os.name == "nt" else "bash") if kind == "auto" else kind
+def resolve_local_shell(which=shutil.which, *, platform=None) -> ShellContract:
+    """Resolve the host-local terminal contract; the model never chooses a shell."""
+    platform = platform or os.name
+    if platform == "nt":
+        for name, label, and_or in (
+            ("pwsh", "PowerShell 7", True),
+            ("powershell", "Windows PowerShell 5.1", False),
+        ):
+            if which(name):
+                return ShellContract(
+                    dialect="powershell",
+                    executable=name,
+                    label=label,
+                    and_or=and_or,
+                    env_prefix=False,
+                )
+        raise DomainError("shell_unavailable", "PowerShell is not installed or not on PATH")
+    for name, label in (("bash", "Bash"), ("sh", "POSIX shell (sh)")):
+        if which(name):
+            return ShellContract(
+                dialect="posix", executable=name, label=label, and_or=True, env_prefix=True
+            )
+    raise DomainError("shell_unavailable", "No POSIX shell is installed or on PATH")
 
 
-def shell_command(arguments, workspace_path):
+def resolve_shell_contract(scope=None) -> ShellContract:
+    """Resolve the contract for an execution scope.
+
+    A server sandbox is always a Linux container with a POSIX shell, even when
+    the host desktop runs Windows. Local workspaces use the host-native shell.
+    """
+    if scope is not None and getattr(scope, "server_mode", None) == "sandbox":
+        return SANDBOX_SHELL
+    return resolve_local_shell()
+
+
+def shell_command(arguments, workspace_path, contract: ShellContract | None = None):
     cwd = workspace_path(arguments.cwd)
     if not cwd.is_dir():
         raise DomainError("command_cwd", "Command working directory does not exist")
     if "\x00" in arguments.command:
         raise DomainError("command_argument", "Command contains a NUL character")
-    kind = shell_kind(arguments.shell)
-    candidates = ("pwsh", "powershell") if kind == "powershell" else ("bash",)
-    executable = next((found for name in candidates if (found := shutil.which(name))), None)
-    # Windows exposes a WSL launcher as bash.exe, which is not a native workspace shell.
-    if kind == "bash" and os.name == "nt" and executable:
-        if Path(executable).parent.name.lower() == "system32":
-            raise DomainError("shell_unavailable", "Use PowerShell or put Git Bash on PATH")
+    contract = contract or resolve_local_shell()
+    executable = shutil.which(contract.executable)
     if executable is None:
-        raise DomainError("shell_unavailable", f"{kind} is not installed or not on PATH")
-    flags = (
-        ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
-        if kind == "powershell"
-        else ["--noprofile", "--norc", "-c"]
-    )
+        raise DomainError(
+            "shell_unavailable", f"{contract.label} is not installed or not on PATH"
+        )
+    if contract.dialect == "powershell":
+        flags = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
+    elif Path(executable).name.lower().startswith("bash"):
+        flags = ["--noprofile", "--norc", "-c"]
+    else:
+        flags = ["-c"]
     command = arguments.command
     payload = None
-    if kind == "powershell":
+    if contract.dialect == "powershell":
         # Use stdin so encoding does not expand the command beyond the OS argv limit.
         payload = base64.b64encode(command.encode("utf-8"))
         # Parse user syntax only after the console can emit UTF-8 diagnostics.
@@ -152,10 +182,17 @@ async def stop_tree(process):
     await process.wait()
 
 
-async def bash(
-    arguments: BashArgs, workspace_path, *, on_output=None, live=False, git_ceiling=None
+async def run_terminal(
+    arguments: TerminalArgs,
+    workspace_path,
+    contract: ShellContract | None = None,
+    *,
+    on_output=None,
+    live=False,
+    git_ceiling=None,
 ):
-    argv, cwd, payload = shell_command(arguments, workspace_path)
+    contract = contract or resolve_local_shell()
+    argv, cwd, payload = shell_command(arguments, workspace_path, contract)
     environment = command_environment()
     if git_ceiling is not None:
         environment["GIT_CEILING_DIRECTORIES"] = str(git_ceiling)

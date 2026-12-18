@@ -12,10 +12,14 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
+from deep_harness.domain.shell_contract import TERMINAL_TOOL
+
 READ_TOOLS = frozenset({
     "read", "read_files", "search_files", "symbols", "code_navigation", "list_files",
 })
-ACTION_TOOLS = frozenset({"bash", "edit", "write", "apply_patch", "merge_delegations"})
+ACTION_TOOLS = frozenset(
+    {TERMINAL_TOOL, "edit", "write", "write_output", "apply_patch", "merge_delegations"}
+)
 
 
 @dataclass(frozen=True)
@@ -66,7 +70,7 @@ def _compact_read(tool: str, payload: object) -> str | None:
 def _compact_action(tool: str, payload: object) -> str | None:
     if not isinstance(payload, dict):
         return None
-    if tool == "bash":
+    if tool == TERMINAL_TOOL:
         exit_code = payload.get("exit_code")
         if isinstance(exit_code, int):
             return f"exit {exit_code}"

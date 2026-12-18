@@ -10,7 +10,7 @@ from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from deep_harness.application.atomic_files import ReadArgs, read
-from deep_harness.application.shell import BashArgs, bash
+from deep_harness.application.shell import TerminalArgs, run_terminal
 from deep_harness.bootstrap import ProjectHost
 from deep_harness.runtime.models import LangChainModel
 
@@ -47,7 +47,7 @@ async def test_four_tools_complete_approved_coding_cycle(tmp_path, engine):
             "name": "edit",
             "args": {"path": "new/sub/demo.txt", "old_text": "hello", "new_text": "world"},
         },
-        {"name": "bash", "args": {"command": "echo shell-ok", "cwd": "new/sub"}},
+        {"name": "terminal", "args": {"command": "echo shell-ok", "cwd": "new/sub"}},
         {"name": "read", "args": {"path": "new/sub/demo.txt"}},
     ]
     host = ProjectHost(
@@ -56,12 +56,12 @@ async def test_four_tools_complete_approved_coding_cycle(tmp_path, engine):
     try:
         app = await host.application("one")
         session = await app.create_session(
-            "create", "Use the tools", ("read", "write", "edit", "bash"), engine=engine
+            "create", "Use the tools", ("read", "write", "edit", "terminal"), engine=engine
         )
         admission = await app.submit(session.id, "send", "code")
         await app.wait_idle()
         assert not (tmp_path / "new").exists()
-        for expected in ("write", "edit", "bash"):
+        for expected in ("write", "edit", "terminal"):
             pending = await app.store.get_admission(admission.id, session.id)
             assert pending.status == "waiting_approval"
             approval = (await app.sessions.status(session.id))["approvals"][0]
@@ -159,7 +159,7 @@ async def test_shell_drains_large_output_preserves_stderr_and_exit_code(tmp_path
     command = "printf '%070000d' 1; echo problem >&2; exit 7"
     if os.name == "nt":
         command = "[Console]::Out.Write('x' * 70000); [Console]::Error.Write('problem'); exit 7"
-    result = await bash(BashArgs(command=command), lambda value: tmp_path / value)
+    result = await run_terminal(TerminalArgs(command=command), lambda value: tmp_path / value)
     assert result["exit_code"] == 7
     assert len(result["stdout"]) == 65_536
     assert result["stdout_truncated"]
@@ -243,7 +243,7 @@ async def test_timed_out_shell_effect_is_unknown_and_never_replayed(tmp_path):
     command = "echo once >> marker.txt; sleep 30"
     if os.name == "nt":
         command = "Add-Content marker.txt once; Start-Sleep -Seconds 30"
-    calls = [{"name": "bash", "args": {"command": command, "timeout_seconds": 2}}]
+    calls = [{"name": "terminal", "args": {"command": command, "timeout_seconds": 2}}]
 
     def factory(scope):
         return LangChainModel(ScriptModel(calls=calls))
@@ -251,7 +251,7 @@ async def test_timed_out_shell_effect_is_unknown_and_never_replayed(tmp_path):
     host = ProjectHost(tmp_path / "state", tmp_path, factory)
     try:
         app = await host.application("one")
-        session = await app.create_session("create", "tools", ("bash",))
+        session = await app.create_session("create", "tools", ("terminal",))
         admission = await app.submit(session.id, "send", "timeout")
         await app.wait_idle()
         pending = await app.store.get_admission(admission.id, session.id)
@@ -262,7 +262,7 @@ async def test_timed_out_shell_effect_is_unknown_and_never_replayed(tmp_path):
         done = await app.store.get_admission(admission.id, session.id)
         assert done.status == "unknown"
         assert "unknown_effect" in done.result
-        assert "bash" in done.result and "2" in done.result
+        assert "terminal" in done.result and "2" in done.result
         marker = (tmp_path / "marker.txt").read_bytes()
     finally:
         await host.close()
@@ -276,7 +276,7 @@ async def test_timed_out_shell_effect_is_unknown_and_never_replayed(tmp_path):
         await restarted.close()
 
 
-@pytest.mark.parametrize("tool", ["write", "edit", "bash"])
+@pytest.mark.parametrize("tool", ["write", "edit", "terminal"])
 async def test_all_harnesses_can_acquire_mutating_primitives(tmp_path, tool):
     """No read-only tier remains; approval policy is the only boundary."""
     host = ProjectHost(

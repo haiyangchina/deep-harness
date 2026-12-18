@@ -18,6 +18,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from deep_harness.application.capabilities import manifest
 from deep_harness.application.instance_config import is_loopback
 from deep_harness.application.jobs import CreateJob, JobBudget
+from deep_harness.application.workspace import PROJECT_PROMPT
 from deep_harness.domain.images import MAX_IMAGES
 from deep_harness.domain.models import DomainError, Harness, WorkspaceMode
 from deep_harness.runtime.inference import usage_totals
@@ -47,7 +48,7 @@ class WebSession(RequestModel):
     request_id: str = Field(min_length=1, max_length=128)
     model_id: str | None = Field(default=None, max_length=48)
     agent_id: str | None = Field(default=None, max_length=48)
-    prompt: str = Field(default="Help with the current task.", min_length=1, max_length=16000)
+    prompt: str = Field(default=PROJECT_PROMPT, min_length=1, max_length=16000)
     harness: Harness = "unified"
     tools: tuple[str, ...] | None = Field(default=None, max_length=64)
     verification_command: str | None = Field(default=None, min_length=1, max_length=4096)
@@ -667,6 +668,25 @@ def workspace_router(instance, *, dependencies=(), local=False):
         service = await instance.application(workspace_id)
         await service.store.run_session(run_id)
         return await service.artifacts.list(run_id)
+
+    @router.get(WORKSPACE + "/sessions/{session_id}/deliverables")
+    async def deliverables(workspace_id: str, session_id: str):
+        service = await instance.application(workspace_id)
+        return await service.deliverables(session_id)
+
+    @router.get(WORKSPACE + "/deliverables/{artifact_id}/raw")
+    async def deliverable_raw(workspace_id: str, artifact_id: str):
+        service = await instance.application(workspace_id)
+        text = await service.deliverable_text(artifact_id)
+        return Response(
+            text,
+            media_type="text/plain; charset=utf-8",
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": "inline",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     @router.get(WORKSPACE + "/artifacts/{artifact_id}")
     async def download(workspace_id: str, artifact_id: str):

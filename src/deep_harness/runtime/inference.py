@@ -3,7 +3,7 @@
 import asyncio
 import json
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, literal_column, select
 
 from deep_harness.domain.models import DomainError
 from deep_harness.infrastructure import schema as s
@@ -37,6 +37,32 @@ async def usage_totals(store, session_id, admission_id=None):
         totals = dict((await conn.execute(query)).mappings().one())
         totals["contains_estimates"] = bool(totals["contains_estimates"])
         return totals
+
+
+async def last_call_tokens(store, session_id, admission_id=None):
+    """Measured total tokens of the most recent exploration call.
+
+    Every call resends the whole projected context, so the previous call's cost
+    is a close lower bound for the next one. Budget guards reserve it *before*
+    issuing the next call instead of learning about the overshoot after the
+    tokens are already spent.
+    """
+    usage = s.model_receipts.c.response["usage"]
+    query = (
+        select(usage["total_tokens"].as_integer())
+        .select_from(s.model_receipts)
+        .join(s.admissions, s.admissions.c.id == s.model_receipts.c.admission_id)
+        .where(
+            s.admissions.c.session_id == session_id,
+            s.model_receipts.c.kind == "main",
+        )
+        .order_by(literal_column("model_receipts.rowid").desc())
+        .limit(1)
+    )
+    if admission_id is not None:
+        query = query.where(s.model_receipts.c.admission_id == admission_id)
+    async with store.engine.connect() as conn:
+        return int(await conn.scalar(query) or 0)
 
 
 def _model_from_runtime(runtime):
@@ -100,17 +126,24 @@ def estimated_input(prompt, messages, *, model=None):
     ) // 3 + 1
 
 
+def _system_prompt(runtime):
+    return getattr(runtime, "system_prompt", None) or runtime.session.prompt
+
+
 class Inference:
     def __init__(self, runtime):
         self.runtime = runtime
 
     async def invoke(self, key, messages, *, enforce_budget=True):
         runtime = self.runtime
+        prompt = _system_prompt(runtime)
         usage = await usage_totals(runtime.store, runtime.session.id, runtime.claim.admission.id)
         model_name = _model_from_runtime(runtime)
-        projected = estimated_input(runtime.session.prompt, messages, model=model_name)
-        if enforce_budget and (
-            usage["total_tokens"] + projected >= runtime.limits.max_run_tokens
+        projected = estimated_input(prompt, messages, model=model_name)
+        if (
+            enforce_budget
+            and runtime.limits.max_run_tokens > 0
+            and usage["total_tokens"] + projected >= runtime.limits.max_run_tokens
         ):
             raise DomainError("budget_exhausted", "Per-run token budget exhausted")
         image_turns = [
@@ -135,14 +168,12 @@ class Inference:
             )
         else:
             response = await with_timeout(
-                runtime.model.complete(
-                    runtime.session.prompt, model_messages, runtime.session.tools
-                ),
+                runtime.model.complete(prompt, model_messages, runtime.session.tools),
                 runtime.model.request_timeout,
             )
         return {
             **response,
-            "usage": normalized_usage(response, runtime.session.prompt, messages, model=model_name),
+            "usage": normalized_usage(response, prompt, messages, model=model_name),
         }
 
     async def stream(self, key, messages):
@@ -152,9 +183,8 @@ class Inference:
         response = None
         clock = asyncio.get_running_loop().time
         last_publish = clock()
-        async for item in runtime.model.stream(
-            runtime.session.prompt, messages, runtime.session.tools
-        ):
+        prompt = _system_prompt(runtime)
+        async for item in runtime.model.stream(prompt, messages, runtime.session.tools):
             if item["kind"] == "delta":
                 pending += item["text"]
                 now = clock()

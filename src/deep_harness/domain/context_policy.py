@@ -16,6 +16,7 @@ from deep_harness.domain.context_workbench import ContinuationPackage
 from deep_harness.domain.evidence_ledger import extract_evidence
 from deep_harness.domain.identity import fingerprint
 from deep_harness.domain.models import DomainError
+from deep_harness.domain.shell_contract import TERMINAL_TOOL
 
 KERNEL_VERSION = "kernel-v3"
 SUMMARY_SCHEMA = "summary-v2"
@@ -38,7 +39,7 @@ READ_TOOLS = frozenset(
         "web_research",
     }
 )
-WRITE_TOOLS = frozenset({"write", "edit", "apply_patch"})
+WRITE_TOOLS = frozenset({"write", "write_output", "edit", "apply_patch"})
 COMPACTED_TOOL_TEXT = "[compacted; see evidence ledger]"
 SKELETON_MARKER = (
     "\n[... tool output compacted (L1); re-run the tool if the details are needed ...]\n"
@@ -513,7 +514,7 @@ def extract_message_facts(messages: list[dict]) -> dict:
                         "source": "tool",
                     }
                 )
-        elif tool == "bash":
+        elif tool == TERMINAL_TOOL:
             exit_code = payload.get("exit_code")
             if type(exit_code) is int:
                 args = call.get("args") if isinstance(call.get("args"), dict) else {}

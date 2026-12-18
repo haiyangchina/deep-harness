@@ -5,6 +5,7 @@ from time import time
 from sqlalchemy import func, insert, select, update
 
 from deep_harness.domain.models import DomainError, ExecutionClaim
+from deep_harness.domain.shell_contract import TERMINAL_TOOL
 from deep_harness.infrastructure import schema as s
 from deep_harness.infrastructure.executions import ExecutionLedger
 from deep_harness.infrastructure.store import BusinessStore
@@ -388,7 +389,7 @@ class ReceiptLedger:
                 ).where(
                     s.effects.c.admission_id == admission_id,
                     s.effects.c.status == "succeeded",
-                    s.interactions.c.proposal["tool_name"].as_string() == "bash",
+                    s.interactions.c.proposal["tool_name"].as_string() == TERMINAL_TOOL,
                 ).limit(1)
             )
         return tool is not None

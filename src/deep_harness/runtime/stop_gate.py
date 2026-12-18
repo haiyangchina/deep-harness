@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from deep_harness.application.config import StopGateSettings, load_stop_gate_settings
 from deep_harness.domain.context_policy import WRITE_TOOLS
+from deep_harness.domain.shell_contract import TERMINAL_TOOL
 
 
 @dataclass
@@ -149,7 +150,7 @@ class StopGate:
             name = message.get("name") or call.get("name")
             if name in WRITE_TOOLS:
                 last_write_index = index
-            if name != "bash":
+            if name != TERMINAL_TOOL:
                 continue
             args = call.get("args") if isinstance(call.get("args"), dict) else {}
             if args.get("command") != command and args.get("argv") != command:

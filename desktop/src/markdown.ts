@@ -3,12 +3,21 @@ import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
 import { webLink } from './web-link.ts'
+import { MermaidDiagram } from './diagram-card.ts'
 
-export function Markdown({ text, openLink }: {
+export function Markdown({ text, openLink, onRepair }: {
   text: string
   openLink?: (href: string) => void
+  onRepair?: (prompt: string) => void
 }) {
   const components: Components = {
+    code: ({ className, children }) => {
+      if (/\blanguage-mermaid\b/.test(className ?? '')) {
+        const source = String(children).replace(/\n$/, '')
+        return createElement(MermaidDiagram, { source, onRepair }) as unknown as React.ReactElement
+      }
+      return createElement('code', { className }, children)
+    },
     a: ({ href, children }) => href && openLink
       ? createElement('a', {
         href,

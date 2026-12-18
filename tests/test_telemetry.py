@@ -44,11 +44,11 @@ def test_failed_tool_is_error_span():
     events = [
         {
             "seq": 1, "type": "tool.started",
-            "payload": {"effect_id": "e1", "tool": "bash", "at": 1.0},
+            "payload": {"effect_id": "e1", "tool": "terminal", "at": 1.0},
         },
         {
             "seq": 2, "type": "tool.failed",
-            "payload": {"effect_id": "e1", "tool": "bash", "error_code": "denied", "at": 1.1},
+            "payload": {"effect_id": "e1", "tool": "terminal", "error_code": "denied", "at": 1.1},
         },
     ]
     trace = TraceDeriver().derive("s", "a", events)

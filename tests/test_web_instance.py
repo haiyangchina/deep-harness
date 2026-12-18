@@ -11,7 +11,7 @@ import pytest
 from deep_harness.application.config import load_model_settings
 from deep_harness.application.instance import InstanceHost
 from deep_harness.application.instance_config import InstanceSettings, SandboxSettings
-from deep_harness.application.shell import BashArgs
+from deep_harness.application.shell import TerminalArgs
 from deep_harness.domain.models import DomainError
 from deep_harness.infrastructure.connectors import HttpTools
 from deep_harness.runtime.model_factory import open_model
@@ -35,7 +35,7 @@ class NamedModel(DiagnosticModel):
                 "tool_calls": [
                     {
                         "id": "sandbox-test",
-                        "name": "bash",
+                        "name": "terminal",
                         "args": {"command": "echo changed > sample.txt"},
                     }
                 ],
@@ -281,7 +281,9 @@ async def test_web_boundary_and_attachment_contract(tmp_path):
         assert (
             await client.post(f"{BASE}/sessions", data={"request_id": "form"})
         ).status_code == 415
-        denied = await client.post(f"{BASE}/sessions", json={"request_id": "no", "tools": ["bash"]})
+        denied = await client.post(
+            f"{BASE}/sessions", json={"request_id": "no", "tools": ["terminal"]}
+        )
         assert denied.json()["code"] == "tool_denied"
         sid = await session(client)
         other = await session(client, request_id="other")
@@ -560,7 +562,7 @@ async def test_docker_executable_isolated(tmp_path):
 
     try:
         result = await sandbox.run(
-            BashArgs(
+            TerminalArgs(
                 command=(
                     'test "$(id -u)" = 65534 && test "$(ls /sys/class/net)" = lo && '
                     "! (echo denied > /source/sample.txt) 2>/dev/null && "
@@ -572,12 +574,12 @@ async def test_docker_executable_isolated(tmp_path):
             run_id="test-run",
         )
         continued = await sandbox.run(
-            BashArgs(command="cat sample.txt"), resolve, workspace, run_id="test-run"
+            TerminalArgs(command="cat sample.txt"), resolve, workspace, run_id="test-run"
         )
         assert continued["stdout"].strip() == "changed"
         with pytest.raises(TimeoutError):
             await sandbox.run(
-                BashArgs(command="sleep 20", timeout_seconds=1),
+                TerminalArgs(command="sleep 20", timeout_seconds=1),
                 resolve,
                 workspace,
                 run_id="test-run",
@@ -609,7 +611,7 @@ async def test_web_sandbox_approval_and_diff(tmp_path):
         ) as client,
     ):
         app = await host.application("reference")
-        sid = await session(client, tools=("bash",))
+        sid = await session(client, tools=("terminal",))
         reply = await client.post(
             f"{BASE}/sessions/{sid}/runs",
             json={"submission_id": "sandbox", "text": "sandbox fixture"},
@@ -660,7 +662,7 @@ async def test_web_managed_coding_edits_and_shell_share_persistent_copy(tmp_path
             {"name": "edit", "args": {
                 "path": "sample.txt", "old_text": "original", "new_text": "changed",
             }},
-            {"name": "bash", "args": {"command": command, "purpose": "verify"}},
+            {"name": "terminal", "args": {"command": command, "purpose": "verify"}},
         ])),
     )
     api = create_web_api(host, None)
@@ -681,7 +683,7 @@ async def test_web_managed_coding_edits_and_shell_share_persistent_copy(tmp_path
         assert submitted.status_code == 202, submitted.text
         app = await host.application("reference")
         run_url = f"{BASE}/runs/{submitted.json()['run_id']}"
-        for tool in ("edit", "bash"):
+        for tool in ("edit", "terminal"):
             await app.wait_idle()
             state = (await client.get(f"{BASE}/sessions/{sid}")).json()
             assert state["approvals"], state["latest_admission"]

@@ -21,6 +21,12 @@ class ModelSettings(BaseModel):
         ge=number("model.context_window_tokens_min"),
         le=number("model.context_window_tokens_max"),
     )
+    # Single-call output cap forwarded to the provider (Ollama num_predict).
+    max_output_tokens: int = Field(
+        default=number("model.max_output_tokens"),
+        ge=number("model.max_output_tokens_min"),
+        le=number("model.max_output_tokens_max"),
+    )
     # Thinking-enabled Ollama models (qwen3.5 and friends) put the answer in a
     # separate `thinking` field when reasoning is on. langchain-ollama does not
     # surface that streamed text in AIMessageChunk.content, so the adapter sees
@@ -44,6 +50,8 @@ class ExecutionSettings(BaseModel):
     max_tool_calls: int = Field(
         default=number("execution.max_tool_calls"), ge=1, le=number("execution.max_tool_calls_max")
     )
+    # 0 means unlimited: only the per-call context/output caps, model-call and
+    # wall-clock limits bound the run.
     max_run_tokens: int = Field(
         default=number("execution.max_run_tokens"),
         ge=number("execution.max_run_tokens_min"),

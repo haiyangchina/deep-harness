@@ -58,7 +58,7 @@ def test_manifest_exposes_specs_and_context_policy_without_engine():
 def test_derive_grants_are_uniform_across_harnesses():
     assert derive_grants("research") == derive_grants("research", ())
     assert set(derive_grants("research")) == set(derive_grants("unified"))
-    assert {"write", "edit", "bash"} <= set(derive_grants("research"))
+    assert {"write", "edit", "terminal"} <= set(derive_grants("research"))
 
 
 def test_agent_builders_follow_the_harness_spec():
@@ -81,8 +81,8 @@ def test_context_projection_key_is_unified_across_tiers():
     runtime = SessionRuntime(object(), scope, _Model(), ExecutionSettings())
     standard = runtime.snapshot(("read",), engine="standard")
     deep = runtime.snapshot(("read",), engine="deep")
-    assert standard["version"] == 5
-    assert deep["version"] == 5
+    assert standard["version"] == 7
+    assert deep["version"] == 7
     assert standard["context_projection"]["version"] == KERNEL_VERSION
     assert deep["context_projection"]["version"] == KERNEL_VERSION
     assert standard["context_projection"]["settings"] == deep["context_projection"]["settings"]

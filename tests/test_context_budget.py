@@ -141,8 +141,12 @@ async def test_stream_deltas_and_provider_usage_are_durable(tmp_path):
 
 
 def test_token_window_is_converted_to_bytes_not_treated_as_bytes():
+    from deep_harness.server_config import number
+
     model = LangChainModel(None, identity={"context_window_tokens": 32768})
-    assert model.context_budget_bytes == (32768 - 2048) * 4
+    assert model.context_budget_bytes == (
+        32768 - number("model.context_output_reserve_tokens")
+    ) * 4
     assert LangChainModel(None, identity={}).context_budget_bytes is None
 
 
@@ -196,18 +200,18 @@ async def test_older_tool_output_is_compressed_while_recent_is_preserved():
             "id": "a1",
             "role": "assistant",
             "content": "",
-            "tool_calls": [{"id": "c1", "name": "bash", "args": {"command": "cat big"}}],
+            "tool_calls": [{"id": "c1", "name": "terminal", "args": {"command": "cat big"}}],
         },
-        {"id": "t1", "role": "tool", "tool_call_id": "c1", "name": "bash", "content": old},
+        {"id": "t1", "role": "tool", "tool_call_id": "c1", "name": "terminal", "content": old},
         {"id": "a2", "role": "assistant", "content": "first answer"},
         {"id": "u2", "role": "user", "content": "follow up"},
         {
             "id": "a3",
             "role": "assistant",
             "content": "",
-            "tool_calls": [{"id": "c2", "name": "bash", "args": {"command": "cat small"}}],
+            "tool_calls": [{"id": "c2", "name": "terminal", "args": {"command": "cat small"}}],
         },
-        {"id": "t2", "role": "tool", "tool_call_id": "c2", "name": "bash", "content": "ok"},
+        {"id": "t2", "role": "tool", "tool_call_id": "c2", "name": "terminal", "content": "ok"},
     ]
     projected = await projector.project(_claim(), "prompt", [], messages)
     tool_rows = [row for row in projected if row["role"] == "tool"]

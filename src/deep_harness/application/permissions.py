@@ -17,11 +17,13 @@ from deep_harness.application.capabilities import (
     policy_for,
     reusable,
 )
+from deep_harness.application.outputs import output_directory
 from deep_harness.application.workspace import MUTATING_TOOLS
 from deep_harness.domain.models import DomainError
+from deep_harness.domain.shell_contract import TERMINAL_TOOL
 
 SENSITIVE_PARTS = {".git", ".ssh", ".aws", ".azure", ".kube", ".gnupg"}
-SENSITIVE_NAMES = {"agents.md", "claude.md", ".env", ".npmrc", ".netrc", "credentials"}
+SENSITIVE_NAMES = {".env", ".npmrc", ".netrc", "credentials"}
 FILE_TOOLS = {"read", "write", "edit", "list_files", "search_files", "symbols", "code_navigation"}
 FILE_WRITES = {"write", "edit"}
 
@@ -50,8 +52,11 @@ def classify(call, scope, resolve_path):
         return SCOPE_FILE_READ, None
     if call.name == "apply_patch":
         return SCOPE_FILE_WRITE, "审阅并批准多文件补丁"
-    if call.name == "project_instructions":
-        return SCOPE_SENSITIVE, "读取适用于目标路径的项目指令"
+    if call.name == "write_output":
+        root, _ = output_directory(scope.workspace, resolve_path)
+        if sensitive_path(root):
+            return SCOPE_SENSITIVE, "访问凭据、版本控制或 Agent 指令文件"
+        return SCOPE_FILE_WRITE, "生成交付物文件需要批准"
     if call.name in FILE_TOOLS:
         target = resolve_path(call.arguments.get("path", "."))
         if not target.is_relative_to(scope.workspace):
@@ -61,7 +66,7 @@ def classify(call, scope, resolve_path):
         if call.name in FILE_WRITES:
             return SCOPE_FILE_WRITE, "修改文件需要批准"
         return SCOPE_FILE_READ, None
-    if call.name == "bash":
+    if call.name == TERMINAL_TOOL:
         cwd = resolve_path(call.arguments.get("cwd", "."))
         if not cwd.is_relative_to(scope.workspace) or sensitive_path(cwd):
             return SCOPE_OUTSIDE, "在工作区外或敏感目录执行命令"

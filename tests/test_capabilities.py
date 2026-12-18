@@ -37,7 +37,7 @@ def test_manifest_describes_four_core_capabilities():
     ]
     assert all("sub_capabilities" not in cap for cap in data["capabilities"])
     assert data["core_tools"] == list(CORE_TOOLS)
-    assert len(CORE_TOOLS) == 14 and "local_time" not in CORE_TOOLS
+    assert len(CORE_TOOLS) == 15 and "local_time" not in CORE_TOOLS
     assert {"repo_map", "context_pack", "load_skill", "task_plan"} <= set(CORE_TOOLS)
     assert set(WEB_TOOLS) <= set(CORE_TOOLS)
     assert set(WEB_TOOLS) <= set(READ_ONLY_CORE)
@@ -92,9 +92,9 @@ def test_workspace_constants_are_derived():
     }
     assert not set(WEB_TOOLS) & MUTATING_TOOLS
     assert set(READ_TOOLS) == set(READ_ONLY_CORE)
-    assert {"write", "edit", "bash", "apply_patch"} <= MUTATING_TOOLS
+    assert {"write", "write_output", "edit", "terminal", "apply_patch"} <= MUTATING_TOOLS
     assert set(CORE_TOOLS) | {
-        "apply_patch", "project_instructions", "symbols", "code_navigation", "read_files",
+        "apply_patch", "symbols", "code_navigation", "read_files",
     } == set(CODING_TOOLS)
     assert set(CODING_TOOLS) <= ALL_BUILTIN_TOOLS
     assert set(MUTATING_TOOLS) <= ALL_BUILTIN_TOOLS

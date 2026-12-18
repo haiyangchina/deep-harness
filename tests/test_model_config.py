@@ -36,12 +36,48 @@ async def test_default_cli_routes_to_local_ollama_without_cloud_secret(tmp_path,
         app = await host.application("default")
         assert app.model.model.model == "qwen3.5:9b"
         assert app.model.model.base_url == "http://127.0.0.1:11434"
-        assert app.model.request_timeout == 180
+        assert app.model.request_timeout == 420
         # qwen3.5 is a thinking model; reasoning must be explicitly off or the
         # answer lands in Ollama's `thinking` field and content comes back empty.
         assert app.model.model.reasoning is False
     finally:
         await host.close()
+
+
+def test_local_long_run_defaults_are_unlimited_tokens_with_bounded_calls():
+    from deep_harness.application.config import ExecutionSettings
+    from deep_harness.application.jobs import JobBudget
+
+    execution = ExecutionSettings()
+    assert execution.max_run_tokens == 0
+    assert execution.max_model_calls == 500
+    assert execution.max_tool_calls == 512
+    assert execution.wall_seconds == 7200
+    assert JobBudget().max_run_tokens == 0
+    assert JobBudget().max_model_calls == 500
+    model = load_model_settings()
+    assert model.request_timeout_seconds == 420
+    assert model.context_window_tokens == 40960
+    assert model.max_output_tokens == 8192
+
+
+def test_finalization_uses_model_output_cap_and_normal_request_timeout():
+    from deep_harness.server_config import number, setting
+
+    assert number("model.request_timeout_seconds") == 420
+    assert number("harness_report.finalization_timeout_seconds") == 420
+    # The closing call shares model.max_output_tokens instead of a tiny override.
+    with pytest.raises(KeyError):
+        setting("harness_report.finalization_output_tokens")
+
+
+@pytest.mark.parametrize("provider", ["ollama"])
+def test_ollama_default_call_caps_output_tokens(provider):
+    from deep_harness.runtime.models import ollama_model
+
+    model = ollama_model(model="test", base_url="http://127.0.0.1:11434")
+    assert model.model.num_predict == 8192
+    assert model.identity["max_output_tokens"] == 8192
 
 
 def test_reasoning_defaults_off_and_is_explicitly_opt_in(tmp_path):
@@ -160,7 +196,7 @@ def test_server_yaml_overrides_both_defaults_and_tool_validation(tmp_path):
     probe = """
 from pydantic import ValidationError
 from deep_harness.application.config import ExecutionSettings, load_model_settings
-from deep_harness.application.shell import BashArgs
+from deep_harness.application.shell import TerminalArgs
 from deep_harness.application.workspace import SKIP_DIRECTORIES
 from deep_harness.cli import parser
 from deep_harness.infrastructure.web.settings import WebSettings
@@ -170,10 +206,10 @@ assert load_model_settings().base_url is None
 assert WebSettings().routing == ("bing_cn",)
 assert WebSettings().tavily_api_key_env == "CUSTOM_TAVILY_KEY"
 assert ExecutionSettings().max_model_calls == 30
-assert BashArgs(command="hello").timeout_seconds == 7
+assert TerminalArgs(command="hello").timeout_seconds == 7
 assert parser().parse_args(["--state-dir", "unused", "sessions"]).limit == 42
 try:
-    BashArgs(command="hello", timeout_seconds=10)
+    TerminalArgs(command="hello", timeout_seconds=10)
 except ValidationError:
     pass
 else:

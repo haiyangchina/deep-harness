@@ -58,7 +58,10 @@ async def test_two_worktrees_and_explicit_conflict_checked_delivery(tmp_path):
                                 "new_text": "implemented",
                             },
                         },
-                        {"name": "bash", "args": {"command": "echo passed", "purpose": "verify"}},
+                        {
+                            "name": "terminal",
+                            "args": {"command": "echo passed", "purpose": "verify"},
+                        },
                     ]
                 )
             )
@@ -72,7 +75,7 @@ async def test_two_worktrees_and_explicit_conflict_checked_delivery(tmp_path):
             await app.create_session(
                 name,
                 "Make a fix",
-                ("edit", "bash"),
+                ("edit", "terminal"),
                 engine="deep",
                 harness="coding",
                 workspace_mode="worktree",
@@ -342,7 +345,7 @@ async def test_operator_verifier_runs_when_agent_omits_it(tmp_path):
     try:
         app = await host.application("default")
         session = await app.create_session(
-            "create", "Finish the task", ("bash",), engine="deep", harness="coding",
+            "create", "Finish the task", ("terminal",), engine="deep", harness="coding",
             workspace_mode="copy", verification_command="echo operator-verifier",
         )
         admission = await app.submit(session.id, "run", "Summarize only")

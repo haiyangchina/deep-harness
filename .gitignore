@@ -21,6 +21,7 @@ envs/
 # 打包构建产物
 build/
 dist/
+outputs/
 *.egg-info/
 *.egg
 *.whl

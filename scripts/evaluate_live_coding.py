@@ -28,7 +28,7 @@ def safe_proposal(proposal, targets, verify_command):
         return args["path"] in targets
     if tool == "apply_patch":
         return all(row["path"] in targets for row in args["files"])
-    if tool == "bash":
+    if tool == "terminal":
         return (
             verify_command is not None
             and args.get("cwd", ".") == "."

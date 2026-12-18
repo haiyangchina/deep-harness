@@ -26,7 +26,7 @@ from deep_harness.domain.telemetry import (
 )
 
 
-def _tool_trace(trace_id, *, error=False, code="timeout", tool="bash"):
+def _tool_trace(trace_id, *, error=False, code="timeout", tool="terminal"):
     tool_span = Span(
         span_id=fingerprint((trace_id, "tool"))[:16],
         name=f"execute_tool {tool}",

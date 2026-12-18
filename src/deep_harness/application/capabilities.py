@@ -15,6 +15,7 @@ from typing import Literal
 from deep_harness.application.harness_spec import HARNESSES, PUBLIC_HARNESSES, spec_for
 from deep_harness.application.harness_spec import manifest as harness_manifest
 from deep_harness.domain.models import DomainError
+from deep_harness.domain.shell_contract import TERMINAL_TOOL
 
 
 @dataclass(frozen=True)
@@ -71,11 +72,17 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
     CapabilitySpec(
         key="file_write",
         label="文件写入与编辑",
-        description="创建或覆盖 UTF-8 文件，对唯一匹配做精确替换。",
-        tools=("write", "edit"),
+        description=(
+            "创建或覆盖 UTF-8 文件，对唯一匹配做精确替换，"
+            "并在项目输出目录生成带时间戳的交付物文件。"
+        ),
+        tools=("write", "edit", "write_output"),
         tier="core",
         risk="write",
-        approval_hint="按批准模式逐次确认；覆盖已有文件需要 expected_sha256。",
+        approval_hint=(
+            "按批准模式逐次确认；覆盖已有文件需要 expected_sha256；"
+            "生成交付物使用 write_output 自动落盘输出目录。"
+        ),
     ),
     CapabilitySpec(
         key="task_control",
@@ -90,7 +97,7 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         key="command_exec",
         label="本地命令执行",
         description="在工作区相对 cwd 执行 Shell 命令，返回退出码、标准输出与标准错误。",
-        tools=("bash",),
+        tools=(TERMINAL_TOOL,),
         tier="core",
         risk="command",
         approval_hint="每条命令按批准模式逐次确认（full 模式除外），不区分命令用途。",
@@ -131,18 +138,19 @@ EXTENSION_TOOLS: tuple[str, ...] = (
     "apply_patch",
 )
 CODING_SESSION_TOOLS = (
-    "apply_patch", "delegate_task", "check_delegation", "project_instructions", "symbols",
+    "apply_patch", "delegate_task", "check_delegation", "symbols",
     "read_files",
     "merge_delegations", "code_navigation",
 )
-CAPABILITY_VERSION = 4
+CAPABILITY_VERSION = 7
 
 # Full built-in tool set granted to every session. Kept as a literal here to
 # avoid a circular import (tools.py imports READ_ONLY_SCOPES from this module).
 # tests/test_capabilities.py asserts this equals set(tools.TOOL_ARGUMENTS).
 ALL_BUILTIN_TOOLS: frozenset[str] = frozenset({
-    "read", "write", "edit", "apply_patch", "bash", "list_files", "read_files",
-    "search_files", "project_instructions", "symbols", "code_navigation",
+    "read", "write", "write_output", "edit", "apply_patch", TERMINAL_TOOL,
+    "list_files", "read_files",
+    "search_files", "symbols", "code_navigation",
     "save_memory", "repo_map", "delegate_task", "check_delegation",
     "merge_delegations", "web_search", "web_fetch", "web_extract", "web_research",
     "context_pack", "task_plan", "load_skill",
@@ -155,7 +163,15 @@ READ_ONLY_HARNESSES: frozenset[str] = frozenset(
 )
 
 MUTATING_EXTENSIONS = frozenset(
-    {"save_memory", "write", "edit", "bash", "apply_patch", "merge_delegations"}
+    {
+        "save_memory",
+        "write",
+        "write_output",
+        "edit",
+        TERMINAL_TOOL,
+        "apply_patch",
+        "merge_delegations",
+    }
 )
 
 
@@ -183,7 +199,10 @@ ACCESS_SCOPES: tuple[AccessScope, ...] = (
         key="file_operations",
         label="文件操作",
         description="读取、创建、修改、上传、删除此计算机上任意位置的文件。",
-        scope_keys=(SCOPE_FILE_READ, SCOPE_FILE_WRITE, SCOPE_OUTSIDE, SCOPE_SENSITIVE),
+        scope_keys=(
+            SCOPE_FILE_READ, SCOPE_FILE_WRITE, SCOPE_OUTSIDE,
+            SCOPE_SENSITIVE,
+        ),
         approval_hint="工作区内只读免批；写入与工作区外访问除完全访问外逐次确认。",
     ),
     AccessScope(
@@ -213,7 +232,10 @@ READ_ONLY_SCOPES: frozenset[str] = frozenset({SCOPE_FILE_READ})
 # "exempt" never asks; "per_round" asks once per admission for that scope;
 # "per_call" asks for every invocation.
 PERMISSION_POLICY: dict[str, dict[str, str]] = {
-    "ask": {"*": "per_call", SCOPE_FILE_READ: "exempt"},
+    "ask": {
+        "*": "per_call",
+        SCOPE_FILE_READ: "exempt",
+    },
     "auto": {
         "*": "per_call",
         SCOPE_FILE_READ: "exempt",

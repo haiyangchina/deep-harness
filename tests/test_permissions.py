@@ -60,10 +60,10 @@ def project(tmp_path, calls):
 )
 def test_auto_never_mistakes_external_programs_or_expansions_for_bash_builtins(tmp_path, command):
     session = Session(
-        "one", "profile", "operator", "prompt", ("bash",), "standard", permission_mode="auto"
+        "one", "profile", "operator", "prompt", ("terminal",), "standard", permission_mode="auto"
     )
     scope = ProfileScope("profile", tmp_path / "state", tmp_path, tmp_path / "state")
-    call = ToolCall("one", "bash", {"command": command, "shell": "bash"})
+    call = ToolCall("one", "terminal", {"command": command})
     assert approval_reason(call, session, scope, lambda path: tmp_path / path) is not None
 
 
@@ -112,17 +112,17 @@ async def test_network_commands_dispatch_only_under_the_selected_policy(
 ):
     dispatched = []
 
-    async def command(arguments, path):
+    async def command(arguments, path, *args, **kwargs):
         dispatched.append(arguments.command)
         return {"exit_code": 0, "stdout": "network stub", "stderr": ""}
 
-    monkeypatch.setattr("deep_harness.application.tools.bash", command)
-    calls = [{"name": "bash", "args": {"command": "curl https://example.invalid"}}]
+    monkeypatch.setattr("deep_harness.application.tools.run_terminal", command)
+    calls = [{"name": "terminal", "args": {"command": "curl https://example.invalid"}}]
     host = project(tmp_path, calls)
     try:
         app = await host.application("one")
         session = await app.create_session(
-            "create", "tools", ("bash",), permission_mode=mode,
+            "create", "tools", ("terminal",), permission_mode=mode,
             full_access_acknowledged=(mode == "full"),
         )
         admission = await app.submit(session.id, "send", "network")
@@ -145,21 +145,21 @@ async def test_network_commands_dispatch_only_under_the_selected_policy(
 async def test_auto_checks_each_command_in_one_admission(tmp_path, monkeypatch):
     dispatched = []
 
-    async def command(arguments, path):
+    async def command(arguments, path, *args, **kwargs):
         dispatched.append(arguments.command)
         return {"exit_code": 0, "stdout": "stub", "stderr": ""}
 
-    monkeypatch.setattr("deep_harness.application.tools.bash", command)
+    monkeypatch.setattr("deep_harness.application.tools.run_terminal", command)
     host = project(
         tmp_path,
         [
-            {"name": "bash", "args": {"command": "echo safe"}},
-            {"name": "bash", "args": {"command": "echo risky > risky.txt"}},
+            {"name": "terminal", "args": {"command": "echo safe"}},
+            {"name": "terminal", "args": {"command": "echo risky > risky.txt"}},
         ],
     )
     try:
         app = await host.application("one")
-        session = await app.create_session("create", "tools", ("bash",), permission_mode="auto")
+        session = await app.create_session("create", "tools", ("terminal",), permission_mode="auto")
         admission = await app.submit(session.id, "send", "run")
         await app.wait_idle()
         pending = await app.store.get_admission(admission.id, session.id)

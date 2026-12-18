@@ -14,6 +14,7 @@ import json
 from dataclasses import dataclass
 
 from deep_harness.domain.identity import fingerprint
+from deep_harness.domain.shell_contract import TERMINAL_TOOL
 
 
 @dataclass(frozen=True)
@@ -133,7 +134,7 @@ def repeated_read(messages, *, threshold: int = 5) -> LoopSignal | None:
             continue
         names = {call["name"] for call in calls}
         reads = [call for call in calls if call["name"] in {"read", "read_files", "list_files"}]
-        writes = names & {"write", "edit", "apply_patch", "merge_delegations"}
+        writes = names & {"write", "write_output", "edit", "apply_patch", "merge_delegations"}
         paths: set[str] = set()
         for call in reads:
             args = call["args"]
@@ -254,7 +255,10 @@ def read_without_progress(messages, *, threshold: int = 6) -> LoopSignal | None:
         for call in calls:
             if call["name"] in _PROGRESS_TOOLS:
                 reads += 1
-            elif call["name"] in {"write", "edit", "apply_patch", "bash", "merge_delegations"}:
+            elif call["name"] in {
+                "write", "write_output", "edit", "apply_patch", TERMINAL_TOOL,
+                "merge_delegations",
+            }:
                 reads = 0
         if reads >= threshold:
             return LoopSignal(

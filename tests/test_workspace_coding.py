@@ -141,7 +141,7 @@ async def test_coding_search_prefers_native_tool(tmp_path, request_text, shell_a
         assert done.status == "completed", done.result
         search_tools = [tools for tools in model.bound_tools if "search_files" in tools]
         assert search_tools
-        assert all(("bash" in tools) == shell_available for tools in search_tools)
+        assert all(("terminal" in tools) == shell_available for tools in search_tools)
         assert await app.executions.tool_count(admission.id) == 1
         assert (await app.sessions.status(session.id))["approvals"] == []
     finally:
@@ -181,7 +181,7 @@ async def test_coding_recovers_from_listing_timeout_and_summarizes_with_evidence
         saved = await app.store.get_admission(admission.id, session.id)
         assert saved.status == "completed", saved.result
         report = json.loads(saved.result)
-        assert [row["source"] for row in report["evidence"]] == ["main.py:1"]
+        assert [row["source"] for row in report["evidence"]] == ["main.py:1-1"]
         assert report["execution_evidence"]["reads"][0]["path"] == "main.py"
         rows = await app.store.history(session.id, admission_id=admission.id)
         results = [json.loads(row["content"]) for row in rows if row["role"] == "tool"]
@@ -222,7 +222,7 @@ class CodingFollowupModel(ScriptModel):
             actions = [
                 ("read", {"path": "main.py"}),
                 ("edit", {"path": "main.py", "old_text": "return 1", "new_text": "return 2"}),
-                ("bash", {"command": command, "purpose": "verify"}),
+                ("terminal", {"command": command, "purpose": "verify"}),
             ]
         else:
             actions = [("read_files", {"files": [{"path": "main.py"}]})]
@@ -255,11 +255,11 @@ async def test_same_coding_session_summarizes_then_edits_and_verifies(tmp_path):
         await app.wait_idle()
         saved = await app.store.get_admission(first.id, session.id)
         assert saved.status == "completed"
-        assert json.loads(saved.result)["evidence"][0]["source"] == "main.py:1"
+        assert json.loads(saved.result)["evidence"][0]["source"].startswith("main.py:1")
 
         second = await app.submit(session.id, "change", "修改入口返回值并执行验证")
         await app.wait_idle()
-        for name in ("edit", "bash"):
+        for name in ("edit", "terminal"):
             saved = await app.store.get_admission(second.id, session.id)
             assert saved.status == "waiting_approval", saved.result
             approval = (await app.sessions.status(session.id))["approvals"][0]

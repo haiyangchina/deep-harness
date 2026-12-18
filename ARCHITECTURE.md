@@ -1,4 +1,4 @@
-# deep-harness v1.2.1 架构与技术实现
+# deep-harness v1.2.2 架构与技术实现
 
 deep-harness 是可在本机及服务器运行的通用 Agent 宿主。CLI、Windows 桌面端和同源浏览器工作台共享 Python 应用服务。一次用户输入进入业务库成为一条 admission，随后才交给运行图。模型生成工具提议，宿主决定工具是否获授权、是否需要批准、能否派发，以及结果是否需要人工对账。
 
@@ -196,8 +196,8 @@ flowchart LR
 | 能力 | 技术实现 |
 | --- | --- |
 | 工作区读与搜索 | `read` 返回 UTF-8 内容、SHA-256 和行列游标并登记读取观察（`duplicate_read`、`changed_since_last_read`）。目录扫描跳过常见状态、构建和依赖目录。独立 `WorkspaceIndex`（SQLite，按工作区哈希存放于 `<profile_home>/index/`，不存源码）加速 `search_files`、`symbols`、`repo_map`、`context_pack`；`search_files` 使用流式 ripgrep 与 v2 游标（`case_sensitive/mode/include/exclude/prefer/context_lines/backend/rank_reason`），不兼容旧游标。语言服务由 `LspPool` 管理进程池，无可用服务器时回退文本/语法路径。 |
-| 写入、编辑与补丁 | 同目录临时文件、刷新和原子替换。覆盖已有文件需基线哈希，`edit` 先精确匹配，必要时经 LF/CRLF 归一化定位唯一范围并保留 BOM。显式扩展 `apply_patch` 在写入前重新核验各文件及 hunks，逐文件记录进度。部分落盘后的失败需要对账。 |
-| 终端 | `bash` 根据平台选择 PowerShell 或 Bash，设置工作目录与精简环境，双流持续排空并限制保留量。超时或取消时清理进程组或 Windows Job。 |
+| 写入、编辑与补丁 | 同目录临时文件、刷新和原子替换。生成类交付物通过 `write_output` 统一写入工作区 `outputs/` 目录，文件名由宿主生成为 `<slug>-<YYYYMMDD-HHMMSS>.<ext>`，同名同秒追加序号，不覆盖既有文件。普通 `write` 覆盖已有文件仍需基线哈希，`edit` 先精确匹配，必要时经 LF/CRLF 归一化定位唯一范围并保留 BOM。显式扩展 `apply_patch` 在写入前重新核验各文件及 hunks，逐文件记录进度。部分落盘后的失败需要对账。 |
+| 终端 | `terminal` 在会话创建时按执行作用域冻结 `ShellContract`（本地 Windows：pwsh 优先、否则 Windows PowerShell 5.1；本地 POSIX：bash/sh；服务端沙箱：始终 POSIX）。同一契约生成工具描述、系统提示与失败 hint；模型不能选择 shell。执行时设置工作目录与精简环境，双流持续排空并限制保留量。超时或取消时清理进程组或 Windows Job。 |
 | 联网 | `web_search` 查候选，`web_fetch` 按页读正文，`web_extract` 批量读，`web_research` 在总时限内并发查询、评分去重、补抓和归并引用。Profile 共享并发限制、TTL 缓存和在途合并。公网直抓检查解析地址与重定向，限制大小和时间。正文用不可信内容包装进入工具结果。 |
 | Pi 搜索 | 默认 Pi 优先走 Exa、Parallel；Python 负责外层可用性筛选和回退。每个启用的 Profile 按需复用 Node 工作进程，经 stdio JSON Lines 通信。搜索工作进程负责供应商搜索，正文读取和证据打包留在 Python。 |
 | MCP | Profile 显式配置 stdio 或 Streamable HTTP 连接，支持客户端凭据 OAuth。发现时分页读取工具目录，冻结 schema 指纹；调用前在连接上重新校验目录与参数。通过网关登记派发后才调用远端，远端结果不明时走对账。 |

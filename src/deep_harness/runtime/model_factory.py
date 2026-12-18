@@ -36,6 +36,7 @@ def open_model(
         model = ollama_model(
             **common,
             context_window_tokens=settings.context_window_tokens,
+            max_output_tokens=settings.max_output_tokens,
             reasoning=settings.reasoning,
             keep_alive=settings.keep_alive,
         )

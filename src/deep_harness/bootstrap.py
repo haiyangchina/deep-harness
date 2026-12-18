@@ -23,6 +23,7 @@ from deep_harness.application.config import (
     load_stop_gate_settings,
 )
 from deep_harness.application.curation import CurationService, auto_curation_enabled
+from deep_harness.application.deliverables import MarkdownDeliveries
 from deep_harness.application.development_processes import DevelopmentProcesses
 from deep_harness.application.harness_spec import normalize_harness
 from deep_harness.application.hooks import HookBus
@@ -43,6 +44,7 @@ from deep_harness.domain.context_policy import ContextPolicy
 from deep_harness.domain.identity import fingerprint
 from deep_harness.domain.images import MAX_IMAGES
 from deep_harness.domain.models import DomainError, is_coding_like
+from deep_harness.domain.shell_contract import TERMINAL_TOOL
 from deep_harness.infrastructure.archives import create_archive, restore_archive
 from deep_harness.infrastructure.artifacts import ArtifactStore
 from deep_harness.infrastructure.change_bundles import BundleStore
@@ -110,6 +112,7 @@ class ProfileApplication:
         self.session_management = SessionManagement(self.store)
         self.session_deletion = SessionDeletion(self, self.session_management)
         self.artifacts = ArtifactStore(self.store, upload_limit) if upload_limit else None
+        self.markdown_deliveries = MarkdownDeliveries(self.artifacts)
         self.executions = ExecutionLedger(self.store)
         self.jobs = JobService(self)
         self.schedules = ScheduleService(self)
@@ -269,9 +272,9 @@ class ProfileApplication:
         if self.scope.server_mode:
             denied = {"save_memory"}
             if not managed_sandbox:
-                denied.update({"write", "edit", "apply_patch", *delegation_tools})
+                denied.update({"write", "write_output", "edit", "apply_patch", *delegation_tools})
             if self.scope.server_mode != "sandbox":
-                denied.add("bash")
+                denied.add(TERMINAL_TOOL)
             if set(frozen_tools) & denied or permission_mode != "ask":
                 raise DomainError(
                     "tool_denied", "Tool or permission mode is unavailable on the server"
@@ -363,6 +366,17 @@ class ProfileApplication:
         if self.artifacts is None:
             raise DomainError("artifact_not_found", "Images are unavailable")
         return await self.artifacts.image(session_id, image_id)
+
+    async def deliverables(self, session_id):
+        await self.store.get_session(session_id, "operator")
+        if self.artifacts is None:
+            return []
+        return await self.artifacts.deliverables(session_id)
+
+    async def deliverable_text(self, artifact_id):
+        if self.artifacts is None:
+            raise DomainError("artifact_not_found", "Deliverables are unavailable")
+        return await self.artifacts.raw_text(artifact_id)
 
     async def drain_scheduled(self, session_id: str):
         try:
@@ -757,6 +771,7 @@ class ProfileApplication:
             mcp_bindings=mcp_bindings,
             web_client=self.web,
             artifacts=self.artifacts,
+            deliverables=self.markdown_deliveries,
             context_settings=context_settings,
             frozen_tools=snapshot.get("tools"),
             stop_gate_settings=load_stop_gate_settings(),
@@ -1145,7 +1160,7 @@ class ProfileApplication:
             if not is_coding_like(session.harness) or not task or task.get("owner"):
                 raise DomainError("process_denied", "This session does not own a task workspace")
             if self.scope.server_mode and (
-                not self.executor or task["mode"] != "copy" or "bash" not in session.tools
+                not self.executor or task["mode"] != "copy" or TERMINAL_TOOL not in session.tools
             ):
                 raise DomainError("process_denied", "Web processes require sandbox command access")
             home = self.workspaces.home(session_id) / "processes"

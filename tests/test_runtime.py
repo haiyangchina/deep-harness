@@ -3,8 +3,10 @@
 
 import pytest
 
+from deep_harness.application.shell import resolve_local_shell
 from deep_harness.bootstrap import ProjectHost
 from deep_harness.domain.models import DomainError
+from deep_harness.domain.shell_contract import terminal_guidance
 from deep_harness.runtime.models import DiagnosticModel
 
 
@@ -32,7 +34,12 @@ async def test_conversation_keeps_prompt_tools_and_message_identity_across_turns
         first = await send(app, session, "send-1", "hello")
         second = await send(app, session, "send-2", "again")
         assert first.status == second.status == "completed"
-        assert {row[:2] for row in model.requests} == {("Byte stable prompt", session.tools)}
+        prompts = {row[0] for row in model.requests}
+        assert len(prompts) == 1
+        expected_prompt = next(iter(prompts))
+        assert expected_prompt.startswith("Byte stable prompt")
+        assert terminal_guidance(resolve_local_shell()) in expected_prompt
+        assert {row[1] for row in model.requests} == {session.tools}
         history = await app.store.history(session.id)
         assert [row["role"] for row in history] == ["user", "assistant", "user", "assistant"]
         assert len({row["id"] for row in history}) == 4

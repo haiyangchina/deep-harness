@@ -7,6 +7,8 @@ const workspaceRoutes = {
     /^\/sessions\/[a-z0-9-]+\/(?:usage|delegations|messages\/search|bundle|delivery|images\/[a-z0-9-]+)$/,
     /^\/runs\/[a-z0-9-]+(?:\/(?:artifacts|diff|effects\/[A-Za-z0-9:._-]+\/status))?$/,
     /^\/artifacts\/[a-z0-9-]+$/,
+    /^\/sessions\/[a-z0-9-]+\/deliverables$/,
+    /^\/deliverables\/[a-f0-9]{32}\/raw$/,
     /^\/(?:capabilities|mcp\/tools|skills|memories(?:\/search)?|memory-candidates|bundles\/[a-f0-9]{64})$/,
     /^\/jobs(?:\/[a-z0-9-]+)?$/
   ],

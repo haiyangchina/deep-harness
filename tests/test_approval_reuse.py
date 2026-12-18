@@ -19,7 +19,7 @@ from deep_harness.infrastructure import schema as s
 
 def session_for(mode):
     return Session(
-        "one", "profile", "operator", "prompt", ("read", "write", "bash"), "standard",
+        "one", "profile", "operator", "prompt", ("read", "write", "terminal"), "standard",
         permission_mode=mode,
     )
 
@@ -47,9 +47,11 @@ def test_policy_table_is_exhaustive(mode):
     [
         ("read", {"path": "inside.txt"}, "file_read:workspace"),
         ("write", {"path": "inside.txt", "content": "x"}, "file_write:workspace"),
-        ("bash", {"command": "date", "cwd": "."}, "terminal:workspace"),
+        ("terminal", {"command": "date", "cwd": "."}, "terminal:workspace"),
         ("read", {"path": "../outside.txt"}, "outside:workspace"),
         ("read", {"path": ".env"}, "sensitive:path"),
+        ("read", {"path": "AGENTS.md"}, "file_read:workspace"),
+        ("read_files", {"files": [{"path": "AGENTS.md"}]}, "file_read:workspace"),
         ("mcp__srv__tool", {}, "internet:external"),
         ("web_search", {"query": "latest"}, "internet:external"),
         ("web_fetch", {"url": "https://example.com"}, "internet:external"),

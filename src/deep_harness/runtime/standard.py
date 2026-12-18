@@ -11,10 +11,13 @@ from deep_harness.application.config import (
     load_context_settings,
     load_stop_gate_settings,
 )
+from deep_harness.application.project_instructions import with_project_instructions
+from deep_harness.application.shell import resolve_shell_contract
 from deep_harness.application.tools import ToolGateway, tool_definitions
 from deep_harness.domain.context_policy import ContextPolicy
 from deep_harness.domain.identity import fingerprint
 from deep_harness.domain.models import DomainError, ToolCall
+from deep_harness.domain.shell_contract import TERMINAL_TOOL, terminal_guidance
 from deep_harness.infrastructure.branches import BranchLedger
 from deep_harness.runtime.approval_checkpoint import (
     interrupt_outcome,
@@ -24,7 +27,7 @@ from deep_harness.runtime.approval_checkpoint import (
 from deep_harness.runtime.context import ContextProjector, record_projection
 from deep_harness.runtime.continuation import ContinuationController
 from deep_harness.runtime.images import user_message
-from deep_harness.runtime.inference import Inference, usage_totals
+from deep_harness.runtime.inference import Inference, last_call_tokens, usage_totals
 from deep_harness.runtime.loops import detect_loops
 from deep_harness.runtime.state import RuntimeState
 from deep_harness.runtime.stop_gate import StopGate
@@ -73,6 +76,7 @@ class StandardRuntime:
         pause_probe=None,
         executor=None,
         artifacts=None,
+        deliverables=None,
         context_settings=None,
         frozen_tools=None,
         stop_gate_settings=None,
@@ -91,10 +95,13 @@ class StandardRuntime:
         self.pause_probe = pause_probe
         self.runtime_state = RuntimeState()
         self.policy = ContextPolicy.from_settings(context_settings or load_context_settings())
+        self.shell_contract = resolve_shell_contract(scope)
         if frozen_tools is not None:
             self.tool_specs = list(frozen_tools)
         else:
-            self.tool_specs = tool_definitions(session.tools, mcp_bindings)
+            self.tool_specs = tool_definitions(
+                session.tools, mcp_bindings, shell_contract=self.shell_contract
+            )
         if hasattr(model, "with_tool_specs"):
             self.model = model.with_tool_specs(self.tool_specs)
         self.context = ContextProjector(
@@ -120,7 +127,17 @@ class StandardRuntime:
             mcp_bindings=mcp_bindings,
             web_client=web_client,
             executor=executor,
+            deliverables=deliverables,
+            artifacts=artifacts,
+            shell_contract=self.shell_contract,
         )
+        self.system_prompt = with_project_instructions(
+            self.session.prompt, self.gateway.scope.workspace, self.gateway.path
+        )
+        if TERMINAL_TOOL in session.tools:
+            guidance = terminal_guidance(self.shell_contract)
+            if guidance not in self.system_prompt:
+                self.system_prompt = f"{self.system_prompt}\n\n{guidance}"
         graph = StateGraph(State)
         graph.add_node("model", self._model)
         graph.add_node("tools", self._tools)
@@ -133,7 +150,7 @@ class StandardRuntime:
             "recursion_limit": 2 * limits.max_model_calls + 4,
         }
 
-    def _should_finalize(self, state: State, totals: dict) -> bool:
+    def _should_finalize(self, state: State, totals: dict, reserve: int = 0) -> bool:
         """Decide whether to stop exploring and produce a bounded final answer.
 
         The decision and its reason live on the explicit RuntimeState so the
@@ -144,9 +161,14 @@ class StandardRuntime:
         if not totals.get("model_calls"):
             return False
         ratio = float(number("finalization.budget_ratio"))
+        token_limit = self.limits.max_run_tokens
         reason = None
-        if totals["total_tokens"] >= self.limits.max_run_tokens * ratio:
+        if token_limit > 0 and totals["total_tokens"] >= token_limit * ratio:
             reason = "budget_ratio"
+        elif token_limit > 0 and totals["total_tokens"] + int(reserve) >= token_limit:
+            # Reserve the next call's measured cost before issuing it, so the
+            # bounded finalization runs while the answer can still be produced.
+            reason = "budget_reserve"
         elif totals["model_calls"] >= self.limits.max_model_calls - 1:
             reason = "model_call_limit"
         elif bool(setting("loops.enabled")):
@@ -187,12 +209,13 @@ class StandardRuntime:
 
         runtime = SimpleNamespace(
             store=self.store,
-            session=SimpleNamespace(id=self.session.id, prompt=self.session.prompt, tools=()),
+            session=SimpleNamespace(id=self.session.id, prompt=self.system_prompt, tools=()),
             claim=self.claim,
             model=self.model,
             artifacts=self.artifacts,
             executions=self.executions,
             limits=self.limits,
+            system_prompt=self.system_prompt,
         )
         response = await Inference(runtime).invoke(
             f"{key}:final", final_messages, enforce_budget=False
@@ -211,7 +234,11 @@ class StandardRuntime:
             raise DomainError("budget_exhausted", "Model call limit reached")
         key = f"{state['admission_id']}:model:{state['step']}"
         early_totals = await usage_totals(self.store, self.session.id, self.claim.admission.id)
-        if self._should_finalize(state, early_totals):
+        reserve = (
+            await last_call_tokens(self.store, self.session.id, self.claim.admission.id)
+            if self.limits.max_run_tokens > 0 else 0
+        )
+        if self._should_finalize(state, early_totals, reserve):
             return await self._finalize(state, key)
         handoff = await self.continuation.check(
             self, totals=early_totals, messages=state["messages"]
@@ -228,7 +255,7 @@ class StandardRuntime:
             return {"messages": [message], "step": state["step"] + 1}
         projected = await self.context.project_context(
             self.claim,
-            self.session.prompt,
+            self.system_prompt,
             self.tool_specs,
             state["messages"],
             max_context_bytes=getattr(self.model, "context_budget_bytes", None),
@@ -246,7 +273,14 @@ class StandardRuntime:
             response = {**response, "id": key, "role": response.get("role", "assistant")}
             await self.receipts.save_model(self.claim, key, digest, response)
         totals = await usage_totals(self.store, self.session.id, self.claim.admission.id)
-        if totals["total_tokens"] > self.limits.max_run_tokens:
+        # A tool-free answer is final: its tokens are already spent, so refusing
+        # it after the fact would only discard a usable answer. Keep the ceiling
+        # for responses that still want another tool round.
+        if (
+            self.limits.max_run_tokens > 0
+            and totals["total_tokens"] > self.limits.max_run_tokens
+            and response.get("tool_calls")
+        ):
             raise DomainError("budget_exhausted", "Per-run token budget exceeded by model output")
         if not response.get("tool_calls"):
             gate = await self.stop_gate.evaluate(

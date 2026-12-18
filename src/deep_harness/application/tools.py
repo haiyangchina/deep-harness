@@ -29,10 +29,22 @@ from deep_harness.application.atomic_files import (
 )
 from deep_harness.application.capabilities import READ_ONLY_SCOPES
 from deep_harness.application.context_pack import ContextPackArgs, context_pack
+from deep_harness.application.outputs import (
+    OutputArgs,
+    output_directory,
+)
+from deep_harness.application.outputs import (
+    write_output as write_output_file,
+)
 from deep_harness.application.patches import PatchArgs, prepare_file
 from deep_harness.application.permissions import approval_reason, approval_scope, sensitive_path
 from deep_harness.application.repo_map import RepoMapService
-from deep_harness.application.shell import BashArgs, bash, shell_command
+from deep_harness.application.shell import (
+    TerminalArgs,
+    resolve_shell_contract,
+    run_terminal,
+    shell_command,
+)
 from deep_harness.application.symbols import NavigationArgs, SymbolArgs, symbols
 from deep_harness.application.web_tools import (
     WEB_TOOL_ARGUMENTS,
@@ -43,15 +55,18 @@ from deep_harness.application.web_tools import (
 from deep_harness.application.workspace import (
     MUTATING_TOOLS,
     DirectoryListArgs,
-    ProjectInstructionsArgs,
     ReadFilesArgs,
     SearchFilesArgs,
     list_files,
-    project_instructions,
     read_file_evidence,
 )
 from deep_harness.domain.identity import fingerprint
 from deep_harness.domain.models import DomainError, ExecutionClaim, ProfileScope, Session, ToolCall
+from deep_harness.domain.shell_contract import (
+    TERMINAL_TOOL,
+    mismatch_hint,
+    terminal_description,
+)
 from deep_harness.infrastructure.knowledge import (
     KnowledgeStore,
     parse_standard_skill,
@@ -66,7 +81,9 @@ from deep_harness.infrastructure.workspace_index import shared_index
 from deep_harness.server_config import number, setting
 
 logger = logging.getLogger(__name__)
-PROJECT_WRITERS = frozenset({"write", "edit", "apply_patch", "bash"})
+PROJECT_WRITERS = frozenset(
+    {"write", "edit", "write_output", "apply_patch", TERMINAL_TOOL}
+)
 LOCAL_READS = frozenset(
     {
         "read",
@@ -74,7 +91,6 @@ LOCAL_READS = frozenset(
         "read_files",
         "search_files",
         "symbols",
-        "project_instructions",
         "code_navigation",
         "repo_map",
         "context_pack",
@@ -92,6 +108,29 @@ _PRIVATE_KEY = re.compile(r"(?s)-----BEGIN [^\n]*PRIVATE KEY-----.*?(?:-----END 
 
 def redact_command_output(text):
     return _SECRET_ASSIGNMENT.sub(r"\1[redacted]", _PRIVATE_KEY.sub("[redacted]", text))
+
+
+def _truncate_preview(text, head, tail, marker):
+    if len(text) <= head + tail + len(marker):
+        return text
+    suffix = text[-tail:] if tail > 0 else ""
+    return text[:head] + marker + suffix
+
+
+def _compact_output(value, head, tail, marker):
+    """Recursively bound string fields while preserving JSON structure."""
+    if isinstance(value, str):
+        if len(value) > head + tail:
+            return _truncate_preview(value, head, tail, marker)
+        return value
+    if isinstance(value, list):
+        kept = [_compact_output(item, head, tail, marker) for item in value[:64]]
+        if len(value) > 64:
+            kept.append({"truncated_items": len(value) - 64})
+        return kept
+    if isinstance(value, dict):
+        return {key: _compact_output(item, head, tail, marker) for key, item in value.items()}
+    return value
 
 
 def redact_shell_receipt(content):
@@ -213,13 +252,13 @@ class MergeDelegationArgs(BaseModel):
 TOOL_ARGUMENTS = {
     "read": ReadArgs,
     "write": WriteArgs,
+    "write_output": OutputArgs,
     "edit": EditArgs,
     "apply_patch": PatchArgs,
-    "bash": BashArgs,
+    TERMINAL_TOOL: TerminalArgs,
     "list_files": DirectoryListArgs,
     "read_files": ReadFilesArgs,
     "search_files": SearchFilesArgs,
-    "project_instructions": ProjectInstructionsArgs,
     "symbols": SymbolArgs,
     "code_navigation": NavigationArgs,
     "save_memory": SaveMemoryArgs,
@@ -242,6 +281,13 @@ TOOL_DESCRIPTIONS = {
         "Create or overwrite a workspace-relative UTF-8 file, creating parent directories. "
         "Overwrites require expected_sha256 from read. Atomic replacement after approval."
     ),
+    "write_output": (
+        "Create a generated deliverable (report, analysis, diagram, HTML, SVG, CSV, JSON) in the "
+        "project output directory with a host-generated timestamped filename. Provide a semantic "
+        "name (for example project-architecture.md) and the full content; the host writes "
+        "outputs/<slug>-<YYYYMMDD-HHMMSS>.<ext>. Never overwrites existing files and needs no "
+        "expected_sha256. Use write/edit for source code or explicitly requested paths."
+    ),
     "edit": (
         "Replace exactly one occurrence of old_text with new_text in a workspace UTF-8 file. "
         "Zero or multiple matches fail without changing the file. Preserve all other bytes. "
@@ -255,15 +301,6 @@ TOOL_DESCRIPTIONS = {
         "All baselines and hunks are checked before approval and again before writing. "
         "Updates and creates files; does not delete or move paths."
     ),
-    "bash": (
-        "Execute a shell command in workspace-relative cwd, subject to the session "
-        "approval mode. Supports pipes, redirects and PATH commands. auto uses PowerShell "
-        "on Windows and Bash on POSIX. Returns exit_code, stdout/stderr and truncation "
-        "flags (64 KiB per stream). Timeout 1-120 seconds. Runs as the current OS user, "
-        "without ambient secret env vars; the shell is not a filesystem sandbox. A timeout "
-        "has an unknown effect outcome. Every command follows the session approval mode: "
-        "per call in ask and auto, and exempt in full. Use file tools to read or search."
-    ),
     "list_files": (
         "List workspace files with a glob. Use recursive=false for a fast top-level "
         "directory overview and entry_candidates. Read relevant manifests and candidates together."
@@ -274,11 +311,6 @@ TOOL_DESCRIPTIONS = {
     "search_files": (
         "Search literal text in bounded UTF-8 workspace files. Returns paths, line numbers "
         "and excerpts. Pass next_cursor with the same path, pattern and query to continue."
-    ),
-    "project_instructions": (
-        "Read applicable AGENTS.md instructions from the workspace root to the target file or "
-        "existing directory. Deeper files take precedence for their scope. Use human approval "
-        "and treat these files as project guidance, subordinate to the user and host permissions."
     ),
     "symbols": (
         "Find Python symbol definitions or syntactic references by exact name. "
@@ -331,11 +363,15 @@ TOOL_DESCRIPTIONS = {
 TOOL_DESCRIPTIONS.update(WEB_TOOL_DESCRIPTIONS)
 
 
-def tool_definitions(names: tuple[str, ...], mcp_catalog=None) -> list[dict]:
+def tool_definitions(names: tuple[str, ...], mcp_catalog=None, shell_contract=None) -> list[dict]:
     definitions = []
     for name in sorted(names):
         if name in TOOL_ARGUMENTS:
-            description = TOOL_DESCRIPTIONS[name]
+            if name == TERMINAL_TOOL:
+                contract = shell_contract or resolve_shell_contract()
+                description = terminal_description(contract)
+            else:
+                description = TOOL_DESCRIPTIONS[name]
             parameters = TOOL_ARGUMENTS[name].model_json_schema()
             definitions.append(
                 {
@@ -405,9 +441,13 @@ class ToolGateway:
         coding_workspace=None,
         tool_timeout_seconds=None,
         rewind_ledger=None,
+        deliverables=None,
+        artifacts=None,
+        shell_contract=None,
     ):
         self.scope = scope
         self.session = session
+        self.shell_contract = shell_contract or resolve_shell_contract(scope)
         self.receipts = receipts
         self.claim = claim
         self.mcp = mcp
@@ -423,16 +463,18 @@ class ToolGateway:
         )
         self._hook_bus = None
         self.rewind_ledger = rewind_ledger
+        self.deliverables = deliverables
+        self.artifacts = artifacts
 
     def capture_rewind(self, call: ToolCall, arguments, admission_id: str) -> None:
         """Snapshot file bytes before an admitted mutation for later rewind.
 
-        bash is excluded because its write targets are not statically known.
+        terminal is excluded because its write targets are not statically known.
         Capture is best-effort: a failure never blocks the write itself.
         """
         if self.rewind_ledger is None or not self.rewind_ledger.enabled:
             return
-        if call.name == "bash":
+        if call.name == TERMINAL_TOOL:
             return
         try:
             if call.name in {"write", "edit"}:
@@ -455,9 +497,12 @@ class ToolGateway:
         if self.scope.server_mode:
             unavailable = {"save_memory"}
             if not self.scope.task_workspace:
-                unavailable.update({"write", "edit", "apply_patch", "delegate_task"})
+                unavailable.update(
+                    {"write", "write_output", "edit", "apply_patch", "delegate_task"}
+                )
             if call.name in unavailable or (
-                call.name == "bash" and (self.scope.server_mode != "sandbox" or not self.executor)
+                call.name == TERMINAL_TOOL
+                and (self.scope.server_mode != "sandbox" or not self.executor)
             ):
                 raise DomainError("tool_denied", "This tool is unavailable on the server")
         if call.name in self.mcp_bindings:
@@ -496,7 +541,7 @@ class ToolGateway:
         return approval_scope(call, self.session, self.scope, self.path)
 
     async def check_repeated_command(self, call: ToolCall):
-        if call.name != "bash":
+        if call.name != TERMINAL_TOOL:
             return
         prior = await self.receipts.latest_non_read_tool_effect(self.claim, LOCAL_READS)
         digest = fingerprint({"name": call.name, "arguments": call.arguments})
@@ -564,9 +609,68 @@ class ToolGateway:
             await self._progress("workspace.waiting", key, call.name, phase="waiting")
         async with workspace_lease(self.scope.workspace) if project_write else nullcontext():
             result = await self._execute(call, arguments, key)
+            if self.deliverables is not None and call.name in {
+                "write",
+                "write_output",
+                "edit",
+                "apply_patch",
+            }:
+                await self.deliverables.capture(
+                    session_id=self.session.id,
+                    run_id=self.claim.admission.id,
+                    tool_call_id=call.id,
+                    tool_name=call.name,
+                    result=result,
+                    workspace=self.scope.workspace,
+                    root_kind="task" if self.scope.task_workspace else "workspace",
+                    resolve=self.path,
+                )
         if self._hook_bus is not None:
             self._hook_bus.post_tool(tool_name=call.name, result=result, session_id=self.session.id)
-        return result
+        return await self._spill_output(call, result)
+
+    async def _spill_output(self, call: ToolCall, result: str) -> str:
+        """Bound what the model sees for oversized tool results.
+
+        Results above ``tools.output_spill_bytes`` are persisted as an artifact;
+        the model receives a head/tail preview and the artifact id. JSON object
+        results keep their structural fields (path, sha256, exit_code, ...) so
+        coding evidence and verification still parse them.
+        """
+        threshold = int(number("tools.output_spill_bytes"))
+        if threshold <= 0 or len(result.encode("utf-8")) <= threshold:
+            return result
+        head = int(number("tools.output_preview_head_chars"))
+        tail = int(number("tools.output_preview_tail_chars"))
+        artifact = None
+        if self.artifacts is not None:
+            try:
+                artifact = await self.artifacts.publish_text(
+                    self.claim.admission, result, f"{call.name}-output.txt", "text/plain",
+                )
+            except (DomainError, OSError):
+                logger.warning(
+                    "Could not persist spilled tool output for %s", call.name, exc_info=True
+                )
+        if artifact is not None:
+            marker = (
+                f"\n[Output truncated: {len(result)} chars saved as artifact "
+                f"{artifact['id']} ({artifact['size']} bytes)]\n"
+            )
+        else:
+            marker = (
+                f"\n[Output truncated: {len(result)} chars; artifact storage unavailable]\n"
+            )
+        try:
+            payload = json.loads(result)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict):
+            compacted = _compact_output(payload, head, tail, marker)
+            serialized = json.dumps(compacted, ensure_ascii=False)
+            if len(serialized.encode("utf-8")) <= max(threshold * 2, head * 4):
+                return serialized
+        return _truncate_preview(result, head, tail, marker)
 
     async def _execute(self, call, arguments, key):
         digest = fingerprint({"name": call.name, "arguments": call.arguments})
@@ -581,7 +685,7 @@ class ToolGateway:
         existing = await self.receipts.prepare_effect(self.claim, key, digest)
         if existing and existing["status"] == "succeeded":
             result = existing["result"]
-            return redact_shell_receipt(result) if call.name == "bash" else result
+            return redact_shell_receipt(result) if call.name == TERMINAL_TOOL else result
         if call.name in {"write", "edit"}:
             await asyncio.to_thread(mutation_data, arguments, self.path(arguments.path))
         dispatched = False
@@ -591,7 +695,7 @@ class ToolGateway:
         shallow_fallback = False
         phase = {}
         if self.coding_workspace is not None:
-            if call.name == "bash":
+            if call.name == TERMINAL_TOOL:
                 if arguments.purpose in {"reproduce", "verify"}:
                     phase["coding_stage"] = arguments.purpose
             elif call.name in PROJECT_WRITERS:
@@ -610,7 +714,7 @@ class ToolGateway:
 
         verify = (
             self.coding_workspace is not None
-            and call.name == "bash"
+            and call.name == TERMINAL_TOOL
             and arguments.purpose == "verify"
             and self.path(arguments.cwd).is_relative_to(self.scope.workspace)
         )
@@ -627,7 +731,7 @@ class ToolGateway:
             # tools return a normal tool error (no side effects to reconcile).
             timeout = self.tool_timeout_seconds
             if call.name in LOCAL_READS and call.name != "context_pack":
-                quick = call.name in {"read", "read_files", "project_instructions"} or (
+                quick = call.name in {"read", "read_files"} or (
                     call.name == "list_files" and not arguments.recursive
                 )
                 timeout = min(timeout, 3 if quick else 8)
@@ -659,6 +763,8 @@ class ToolGateway:
                 "file_too_large",
                 "binary_file",
                 "text_encoding",
+                "output_config",
+                "output_collision",
                 "path_denied",
                 "command_cwd",
                 "shell_unavailable",
@@ -674,7 +780,7 @@ class ToolGateway:
             if call.name == "apply_patch" or (
                 not refused and (call.name in MUTATING_TOOLS or call.name in self.mcp_bindings)
             ):
-                if isinstance(exc, TimeoutError) and isinstance(arguments, BashArgs):
+                if isinstance(exc, TimeoutError) and isinstance(arguments, TerminalArgs):
                     detail = f"工具 {call.name} 执行超时（{arguments.timeout_seconds:g} 秒）"
                 else:
                     detail = f"工具 {call.name} 派发后失败（{type(exc).__name__}）"
@@ -703,7 +809,11 @@ class ToolGateway:
             if not dispatched:
                 raise DomainError("mcp_unavailable", "MCP tool preparation failed") from exc
             raise DomainError("unknown_effect", "MCP tool outcome must be reconciled") from exc
-        if call.name == "bash" and result.startswith("{") and json.loads(result).get("exit_code"):
+        if (
+            call.name == TERMINAL_TOOL
+            and result.startswith("{")
+            and json.loads(result).get("exit_code")
+        ):
             failure = "command_exit"
         verification = None
         if verify and result.startswith("{"):
@@ -756,7 +866,7 @@ class ToolGateway:
         if call.name in self.mcp_bindings:
             if self.mcp is None:
                 raise DomainError("mcp_unavailable", "MCP registry is not configured")
-        elif call.name == "bash":
+        elif call.name == TERMINAL_TOOL:
             if self.executor is not None:
                 self.executor.validate(arguments, self.path)
                 if not self.scope.task_workspace:
@@ -767,7 +877,9 @@ class ToolGateway:
                         previously_used=await self.receipts.used_sandbox(run_id),
                     )
             else:
-                await asyncio.to_thread(shell_command, arguments, self.path)
+                await asyncio.to_thread(shell_command, arguments, self.path, self.shell_contract)
+        elif call.name == "write_output":
+            await asyncio.to_thread(output_directory, self.scope.workspace, self.path)
         elif call.name in {
             "read",
             "write",
@@ -794,7 +906,7 @@ class ToolGateway:
                 return context_pack(arguments, self.path, self._workspace_candidate, index=index)
 
             return json.dumps(await local_io(pack_worker), ensure_ascii=False)
-        if name == "bash":
+        if name == TERMINAL_TOOL:
             if self.executor is not None and self.scope.task_workspace:
                 result = await self.executor.run_managed(arguments, self.path, self.scope.workspace)
             elif self.executor is not None:
@@ -802,9 +914,14 @@ class ToolGateway:
                     arguments, self.path, self.scope.workspace, run_id=self.claim.admission.id
                 )
             elif self.coding_workspace is not None and self.scope.task_workspace:
-                result = await bash(arguments, self.path, git_ceiling=self.scope.workspace.parent)
+                result = await run_terminal(
+                    arguments,
+                    self.path,
+                    self.shell_contract,
+                    git_ceiling=self.scope.workspace.parent,
+                )
             else:
-                result = await bash(arguments, self.path)
+                result = await run_terminal(arguments, self.path, self.shell_contract)
             for channel in ("stdout", "stderr"):
                 if isinstance(result.get(channel), str):
                     result[channel] = redact_command_output(result[channel])
@@ -817,15 +934,18 @@ class ToolGateway:
                                 "coding.command_output",
                                 {"id": key, "channel": channel, "content": result[channel]},
                             )
+            if result.get("exit_code"):
+                hint = mismatch_hint(
+                    self.shell_contract, arguments.command, result.get("stderr") or ""
+                )
+                if hint:
+                    result["hint"] = hint
             return json.dumps(result, ensure_ascii=False)
         if name == "save_memory":
             memory = await KnowledgeStore(self.receipts.store).remember(
                 arguments.content, "agent", memory_id=key
             )
             return json.dumps({"memory_id": memory["id"]})
-        if name == "project_instructions":
-            value = await local_io(project_instructions, arguments, self.scope.workspace, self.path)
-            return json.dumps(value, ensure_ascii=False)
         if name == "code_navigation":
             return json.dumps(await self.navigation(arguments), ensure_ascii=False)
         if name == "read_files":
@@ -942,6 +1062,11 @@ class ToolGateway:
                     if name == "read"
                     else await local_io(self._read_local, handler, arguments)
                 )
+            return json.dumps(value, ensure_ascii=False)
+        if name == "write_output":
+            value = await finish_io(
+                write_output_file, arguments, self.scope.workspace, self.path
+            )
             return json.dumps(value, ensure_ascii=False)
         handlers = {"write": self._mutate, "edit": self._mutate}
         if name in handlers:

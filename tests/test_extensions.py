@@ -27,7 +27,7 @@ def test_hook_registry_fail_closed_on_handler_error():
         raise RuntimeError("boom")
 
     bus.register("PreToolUse", "bad", bad)
-    decision, _ = bus.registry.dispatch(HookContext("PreToolUse", tool_name="bash"))
+    decision, _ = bus.registry.dispatch(HookContext("PreToolUse", tool_name="terminal"))
     assert decision.decision == "deny"
 
 
@@ -36,7 +36,7 @@ def test_hook_deny_wins_and_annotation_collected():
     bus.enabled = True
     bus.register("PreToolUse", "note", lambda ctx: HookDecision.allow(annotation="careful"))
     bus.register("PreToolUse", "block", lambda ctx: HookDecision.deny("nope"))
-    decision, annotations = bus.pre_tool(tool_name="bash")
+    decision, annotations = bus.pre_tool(tool_name="terminal")
     assert decision.decision == "deny"
     assert "careful" in annotations
 
@@ -51,7 +51,7 @@ def test_hook_enforce_raises_domain_error():
 def test_hooks_disabled_are_noop():
     bus = HookBus()
     bus.register("PreToolUse", "block", lambda ctx: HookDecision.deny("nope"))
-    decision, annotations = bus.pre_tool(tool_name="bash")
+    decision, annotations = bus.pre_tool(tool_name="terminal")
     assert decision.decision == "allow"
     assert annotations == []
 
@@ -101,5 +101,5 @@ def test_plan_render_and_digest():
 
 def test_plan_mode_is_read_only():
     assert is_plan_read_tool("read_files")
-    assert "bash" not in PLAN_MODE_READ_TOOLS
+    assert "terminal" not in PLAN_MODE_READ_TOOLS
     assert not is_plan_read_tool("write")

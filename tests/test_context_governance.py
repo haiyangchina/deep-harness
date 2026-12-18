@@ -15,7 +15,7 @@ def test_evidence_ledger_keeps_path_line_and_exit_codes():
             }),
         },
         {
-            "role": "tool", "name": "bash", "tool_call_id": "c2",
+            "role": "tool", "name": "terminal", "tool_call_id": "c2",
             "content": json.dumps({"exit_code": 0, "stdout": "ok"}),
         },
         {
@@ -34,7 +34,7 @@ def test_evidence_ledger_keeps_path_line_and_exit_codes():
 
 def test_evidence_ledger_respects_char_limit():
     messages = [
-        {"role": "tool", "name": "bash", "content": json.dumps({"exit_code": i})}
+        {"role": "tool", "name": "terminal", "content": json.dumps({"exit_code": i})}
         for i in range(50)
     ]
     ledger = extract_evidence(messages, limit_chars=40)

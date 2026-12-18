@@ -94,14 +94,15 @@ class ContextProjector:
         if self.output_reserve_tokens is not None:
             return int(self.output_reserve_tokens)
         identity = getattr(self.model, "identity", None)
-        reserve = 2048
+        try:
+            reserve = int(number("model.context_output_reserve_tokens"))
+        except Exception:
+            reserve = 2048
         if isinstance(identity, dict) and identity.get("context_output_reserve_tokens"):
             reserve = int(identity["context_output_reserve_tokens"])
-        try:
-            finalization = int(number("harness_report.finalization_output_tokens"))
-        except Exception:
-            finalization = 640
-        return max(reserve, finalization)
+        # Finalization now uses the model-level output cap (same reserve), so
+        # there is no separate, larger closing-call reservation anymore.
+        return reserve
 
     async def _read_head(self, session_id: str) -> HeadView:
         if not hasattr(self.store, "engine"):

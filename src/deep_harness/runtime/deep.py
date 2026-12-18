@@ -10,7 +10,7 @@ from deepagents import create_deep_agent
 from deepagents.backends import StateBackend
 from deepagents.middleware import FilesystemMiddleware
 from langchain.tools import ToolRuntime
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import END
@@ -20,7 +20,6 @@ from sqlalchemy import select
 
 from deep_harness.application.coding_evidence import (
     coding_evidence,
-    is_observed_reference,
     project_facts,
     reading_evidence,
 )
@@ -29,13 +28,13 @@ from deep_harness.application.config import (
     load_stop_gate_settings,
 )
 from deep_harness.application.harness_spec import spec_for
+from deep_harness.application.project_instructions import with_project_instructions
+from deep_harness.application.shell import resolve_shell_contract
 from deep_harness.application.tools import LOCAL_READS, ToolGateway, tool_definitions
 from deep_harness.application.workspace import (
     CODING_RESEARCH_TOOLS,
     CODING_TOOLS,
     READ_TOOLS,
-    instruction_paths,
-    instruction_version,
 )
 from deep_harness.domain.context_policy import ContextPolicy
 from deep_harness.domain.identity import fingerprint
@@ -47,6 +46,7 @@ from deep_harness.domain.orchestration import (
     resolve_mode,
     should_verify,
 )
+from deep_harness.domain.shell_contract import TERMINAL_TOOL, terminal_guidance
 from deep_harness.infrastructure import schema as s
 from deep_harness.infrastructure.branches import BranchLedger
 from deep_harness.infrastructure.coding_workspace import CodingWorkspace
@@ -71,7 +71,7 @@ from deep_harness.runtime.context import ContextProjector
 from deep_harness.runtime.continuation import ContinuationController
 from deep_harness.runtime.guard import (
     HarnessGuardMiddleware,
-    finalization_messages,
+    finalization_instruction,
     finalization_timeout,
 )
 from deep_harness.runtime.harnesses import coding_report_body, parse_report
@@ -108,6 +108,7 @@ class HarnessRuntime:
         background_launcher=None,
         executor=None,
         artifacts=None,
+        deliverables=None,
         coding_workspace=None,
         verification_command=None,
         context_settings=None,
@@ -134,6 +135,7 @@ class HarnessRuntime:
         self.writer_lock = writer_lock or asyncio.Lock()
         self.background_launcher = background_launcher
         self.scope = scope
+        self.shell_contract = resolve_shell_contract(scope)
         self.model = model
         self.saver = saver
         self.mcp = mcp
@@ -152,7 +154,7 @@ class HarnessRuntime:
             self.tool_specs = list(frozen_tools)
         else:
             self.tool_specs = tool_definitions(
-                session.tools, mcp_bindings
+                session.tools, mcp_bindings, shell_contract=self.shell_contract
             )
         self.context = ContextProjector(
             store,
@@ -174,7 +176,10 @@ class HarnessRuntime:
             mcp_bindings=mcp_bindings,
             web_client=web_client,
             executor=executor,
+            deliverables=deliverables,
             coding_workspace=self.coding_workspace,
+            artifacts=artifacts,
+            shell_contract=self.shell_contract,
         )
         self.delegations = DelegationLedger(store, executions)
         params = model.model._get_ls_params()
@@ -184,18 +189,18 @@ class HarnessRuntime:
         register_profile(provider, model_name)
         backend = StateBackend()
         prompt = system_prompt_for(session.prompt, session.harness)
+        prompt = with_project_instructions(prompt, self.scope.workspace, self.gateway.path)
         if verification_command:
             prompt += (
                 "\nThe operator selected this final verification command. Run it from the "
                 "workspace root after edits with purpose=verify: "
                 + json.dumps(verification_command, ensure_ascii=False)
             )
-        if "project_instructions" in session.tools:
+        if is_coding_like(session.harness):
             prompt += (
-                "\nUse project_instructions for affected paths before editing. "
-                "apply_patch accepts a single file or a batch. To delete a UTF-8 file, "
+                "\napply_patch accepts a single file or a batch. To delete a UTF-8 file, "
                 "supply its hash and a full deletion patch with +++ /dev/null. "
-                "Run a focused, separate bash command with purpose=verify after all "
+                "Run a focused, separate terminal command with purpose=verify after all "
                 "edits. Do not report verified completion without that evidence."
             )
         if is_coding_like(session.harness) and "delegate_task" in session.tools:
@@ -224,6 +229,11 @@ class HarnessRuntime:
                 "Narrow the query or scope when needed, then use read_files to verify matches. "
                 "Use shell search only if the user explicitly requests a shell command."
             )
+        if TERMINAL_TOOL in session.tools:
+            guidance = terminal_guidance(self.shell_contract)
+            if guidance not in prompt:
+                prompt += f"\n\n{guidance}"
+        self.system_prompt = prompt
         self.graph = create_deep_agent(
             model=model.model,
             tools=[self._tool(spec) for spec in self.tool_specs],
@@ -252,51 +262,6 @@ class HarnessRuntime:
             additional_kwargs=saved.get("provider_extensions", {}),
             response_metadata=saved.get("response_metadata", {}),
         )
-
-    async def _require_project_instructions(self, call, state):
-        if (
-            not is_coding_like(self.session.harness)
-            or "project_instructions" not in self.session.tools
-        ):
-            return
-        if call.name in {"edit", "write"}:
-            paths = [call.arguments["path"]]
-        elif call.name == "apply_patch":
-            paths = [row["path"] for row in call.arguments["files"]]
-        else:
-            return
-        workspace = self.scope.workspace
-
-        def relevant_instructions():
-            required = {}
-            for path in paths:
-                if not self.gateway.path(path).is_relative_to(workspace):
-                    continue
-                for instruction in instruction_paths(path, workspace, self.gateway.path):
-                    required[instruction.relative_to(workspace).as_posix()] = instruction_version(
-                        instruction.stat()
-                    )
-            return required
-
-        required = await asyncio.to_thread(relevant_instructions)
-        if not required:
-            return
-        observed = set()
-        for message in state.get("messages", []):
-            if not isinstance(message, ToolMessage) or message.name != "project_instructions":
-                continue
-            try:
-                receipt = json.loads(message.content)
-            except (TypeError, ValueError):
-                continue
-            for row in receipt.get("files", []):
-                observed.add((row["path"], row.get("version")))
-        if required.items() - observed:
-            raise DomainError(
-                "project_instructions_required",
-                "Read project_instructions for these target paths before editing: "
-                + ", ".join(paths)[:1000],
-            )
 
     def _tool(self, spec):
         original = spec["name"]
@@ -388,7 +353,8 @@ class HarnessRuntime:
                         self.coding_workspace is not None
                         and self.delegation_id is None
                         and original in {
-                            "write", "edit", "apply_patch", "bash", "merge_delegations",
+                            "write", "write_output", "edit", "apply_patch",
+                            TERMINAL_TOOL, "merge_delegations",
                         }
                     )
                     async with (
@@ -398,7 +364,6 @@ class HarnessRuntime:
                         operation = await self._merge_call(call) if original == (
                             "merge_delegations"
                         ) else call
-                        await self._require_project_instructions(operation, runtime.state)
                         await self.gateway.check_repeated_command(operation)
                         required = self.gateway.approval_reason(operation) is not None
                         if required and not await self._approval(operation):
@@ -523,7 +488,7 @@ class HarnessRuntime:
             }
         child_tools = tuple(sorted(allowed.intersection(self.session.tools)))
         if isolated:
-            child_tools = tuple(name for name in child_tools if name != "bash")
+            child_tools = tuple(name for name in child_tools if name != TERMINAL_TOOL)
         child_session = replace(
             self.session,
             prompt=f"{self.session.prompt}\n\n{guide}",
@@ -738,36 +703,48 @@ class HarnessRuntime:
                 "status": verification_status, "receipt": verifier,
                 "required_command": self.verification_command,
             }
-        report, report_status = coding_report_body(answer)
+        summary = coding_report_body(answer)
         reads = evidence["reads"]
-        report["evidence"] = [
-            row for row in report["evidence"] if is_observed_reference(row["source"], reads)
-        ]
-        if not report["evidence"]:
-            report["evidence"] = [
+        if not summary:
+            summary = (
+                "\n".join(project_facts(messages))[: number("harness_report.max_chars")]
+                or "未生成文字答复；以下为执行记录中的已确认事实。"
+            )
+        report = {
+            "summary": summary,
+            # Evidence is assembled from real read receipts; the model no
+            # longer has to echo structured fields or JSON envelopes.
+            "evidence": [
                 {
-                    "source": f'{row["path"]}:{row["first_line"]}-{row["last_line"]}'
-                    if row["first_line"] and row["last_line"] else row["path"],
+                    "source": (
+                        f'{row["path"]}:{row["first_line"]}-{row["last_line"]}'
+                        if row["first_line"] and row["last_line"] else row["path"]
+                    ),
                     "observation": "File read during this run.",
                 }
-                for row in reads[:6]
-            ]
-        report["changes"] = []
-        report["tests"] = [
-            f"{row['command']} (exit {row['exit_code']}, receipt {row['receipt_id']})"
-            for row in evidence["commands"]
-            if row["purpose"] in {"reproduce", "verify"} and type(row["exit_code"]) is int
-        ][-number("harness_report.tests_max_length") :]
+                for row in reads[: number("harness_report.evidence_max_length")]
+            ],
+            "changes": [],
+            "tests": [
+                f"{row['command']} (exit {row['exit_code']}, receipt {row['receipt_id']})"
+                for row in evidence["commands"]
+                if row["purpose"] in {"reproduce", "verify"} and type(row["exit_code"]) is int
+            ][-number("harness_report.tests_max_length") :],
+            "limitations": [],
+        }
         if workspace is not None and workspace["status"] == "observed":
             report["changes"] = [
                 f"{row['status']}: {row['path']}" for row in workspace["files"]
             ][:number("harness_report.changes_max_length")]
+            verification = evidence.get("verification")
+            if verification and verification["status"] != "passed":
+                report["limitations"].append(f"验收状态：{verification['status']}")
         elif files:
             report["changes"] = [f"{row['path']} (SHA-256 {row['sha256']})" for row in files][
                 -number("harness_report.changes_max_length") :
             ]
         return json.dumps(
-            {**report, "report_status": report_status, "execution_evidence": evidence},
+            {**report, "report_status": "markdown", "execution_evidence": evidence},
             ensure_ascii=False,
         )
 
@@ -819,9 +796,20 @@ class HarnessRuntime:
         for row, message in zip(rows, messages, strict=True):
             if row["role"] == "tool":
                 message.name = names.get(row.get("tool_call_id"))
-        system, note = finalization_messages(messages, admission.id)
-        prompt = system.content
-        inputs = [{"role": "user", "content": note.content}]
+        instruction = finalization_instruction(messages, admission.id)
+        wires = [
+            *rows,
+            {"id": instruction.id, "role": "user", "content": instruction.content},
+        ]
+        projected = await self.context.project_context(
+            self.claim,
+            self.system_prompt,
+            self.tool_specs,
+            wires,
+            max_context_bytes=getattr(self.model, "context_budget_bytes", None),
+        )
+        prompt = self.system_prompt
+        inputs = projected.messages
         digest = fingerprint({"prompt": prompt, "messages": inputs, "retry": True})
         key = f"{admission.id}:summary:retry:{digest[:24]}"
         response = await self.receipts.model_result(key, digest)
@@ -842,12 +830,8 @@ class HarnessRuntime:
                                     "at": time(),
                                 },
                             )
-                        settings = (
-                            {"num_predict": number("harness_report.finalization_output_tokens")}
-                            if self.model.identity.get("provider") == "ollama" else None
-                        )
                         response = await self.model.complete(
-                            prompt, inputs, (), model_settings=settings,
+                            prompt, inputs, (), model_settings=None,
                         )
             except TimeoutError:
                 return await self.partial_coding_result("coding_finalization_timeout")
@@ -855,17 +839,20 @@ class HarnessRuntime:
                 return await self.partial_coding_result("coding_finalization")
             if response.get("tool_calls"):
                 return await self.partial_coding_result("coding_finalization_tool_request")
-            _, report_status = coding_report_body(response.get("content"))
-            if report_status == "unavailable":
-                return await self.partial_coding_result("coding_finalization")
+            metadata = response.get("response_metadata") or {}
+            truncated = any(
+                str(metadata.get(name) or "").lower() == "length"
+                for name in ("done_reason", "finish_reason")
+            )
             response.update(
                 id=key,
                 usage=normalized_usage(response, prompt, inputs),
                 response_metadata={
-                    **response.get("response_metadata", {}),
+                    **metadata,
                     "harness_queue_ms": round((started - enqueued) * 1000),
                     "harness_model_ms": round((clock() - started) * 1000),
                     "harness_phase": "finalizing",
+                    **({"harness_truncated": True} if truncated else {}),
                 },
             )
             await self.receipts.save_model(

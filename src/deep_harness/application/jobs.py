@@ -16,6 +16,7 @@ from deep_harness.application.tasks import TaskService
 from deep_harness.application.workspace import PROJECT_PROMPT
 from deep_harness.domain.identity import fingerprint
 from deep_harness.domain.models import DomainError
+from deep_harness.domain.shell_contract import TERMINAL_TOOL
 from deep_harness.infrastructure.jobs import JobLedger
 from deep_harness.server_config import number
 
@@ -117,9 +118,13 @@ class CreateJob(BaseModel):
                 for deps in pending.values():
                     deps.difference_update(ready)
         limits = self.budget.model_dump()
-        if any(value < count for value in limits.values()) or limits[
-            "max_run_tokens"
-        ] < count * number("execution.max_run_tokens_min"):
+        # max_run_tokens == 0 means unlimited, so it imposes no per-stage floor.
+        bounded = {key: value for key, value in limits.items() if value > 0}
+        if any(value < count for value in bounded.values()):
+            raise ValueError("Budget is too small to assign to every stage")
+        if limits["max_run_tokens"] > 0 and limits["max_run_tokens"] < count * max(
+            1, number("execution.max_run_tokens_min")
+        ):
             raise ValueError("Budget is too small to assign to every stage")
         return self
 
@@ -214,18 +219,35 @@ class JobService:
         settings = self._continuation_settings()
         count = len(job["stages"])
         used = await self._used_totals(job)
-        remaining = {key: max(0, value - used.get(key, 0)) for key, value in job["budget"].items()}
+        remaining = {
+            key: (
+                0 if key == "max_run_tokens" and value == 0
+                else max(0, value - used.get(key, 0))
+            )
+            for key, value in job["budget"].items()
+        }
         limits = self.app.limits.model_dump()
         for key, value in job["budget"].items():
+            if key == "max_run_tokens" and value == 0:
+                # Job budget unlimited: inherit the host limit (0 = unlimited,
+                # positive = host fuse) instead of dividing zero.
+                continue
             share = value // count + int(position < value % count)
-            limits[key] = min(limits.get(key, share), share, remaining[key])
+            cap = limits.get(key, share)
+            if key == "max_run_tokens" and cap == 0:
+                cap = share
+            limits[key] = min(cap, share, remaining[key])
         minima = {
             "max_model_calls": settings.min_attempt_model_calls,
             "max_tool_calls": max(0, settings.min_attempt_tool_calls),
             "max_run_tokens": settings.min_attempt_run_tokens,
             "wall_seconds": 1,
         }
-        if any(limits.get(key, 0) < minima[key] for key in minima):
+        if any(
+            limits.get(key, 0) < minima[key]
+            for key in minima
+            if not (key == "max_run_tokens" and limits.get(key) == 0)
+        ):
             raise DomainError(
                 "job_budget_exhausted",
                 "Remaining job budget is too small to start another attempt",
@@ -291,7 +313,7 @@ class JobService:
         if last["batch"] <= last_write:
             return None
         if expected is not None and (
-            last["tool"] != "bash" or last["arguments"].get("command") != expected
+            last["tool"] != TERMINAL_TOOL or last["arguments"].get("command") != expected
         ):
             return None
         if last["arguments"].get("purpose") == "reproduce":
@@ -338,7 +360,12 @@ class JobService:
                 entry = await self.ledger.evidence(stage["admission_id"])
                 stage["evidence"] = entry
         job["used"] = used
-        job["remaining"] = {key: max(0, value - used[key]) for key, value in job["budget"].items()}
+        job["remaining"] = {
+            key: (
+                0 if key == "max_run_tokens" and value == 0 else max(0, value - used[key])
+            )
+            for key, value in job["budget"].items()
+        }
         task = await self._tasks().get_for_job(job_id)
         job["task"] = task
         handoff = None
@@ -712,10 +739,10 @@ class JobService:
         if definition["verify"]:
             verification = (
                 "Run the verification command as a separate, final tool call after all edits. "
-                "When available, set bash purpose to verify. "
+                "When available, set terminal purpose to verify. "
             )
             if command := definition.get("verification_command"):
-                verification += f"Use exactly this bash command: {command}"
+                verification += f"Use exactly this terminal command: {command}"
         await self.app.store.admit(
             session,
             principal="operator",

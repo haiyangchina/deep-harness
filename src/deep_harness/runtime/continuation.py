@@ -24,7 +24,10 @@ class ContinuationController:
         limits = runtime.limits
         if totals.get("model_calls", 0) >= limits.max_model_calls * ratio:
             return True
-        if totals.get("total_tokens", 0) >= limits.max_run_tokens * ratio:
+        if (
+            limits.max_run_tokens > 0
+            and totals.get("total_tokens", 0) >= limits.max_run_tokens * ratio
+        ):
             return True
         return False
 

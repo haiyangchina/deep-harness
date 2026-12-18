@@ -86,9 +86,13 @@ class ModelDefinition(Settings):
     secret_env: str | None = Field(default=None, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
     secret_file: Path | None = None
     capabilities: frozenset[Capability] = frozenset({"text"})
-    context_window_tokens: int = Field(default=32768, ge=4096, le=1_000_000)
+    context_window_tokens: int = Field(
+        default=int(number("model.context_window_tokens")), ge=4096, le=1_000_000
+    )
     request_timeout_seconds: int = Field(
-        default=180, ge=1, le=number("model.request_timeout_seconds_max")
+        default=int(number("model.request_timeout_seconds")),
+        ge=1,
+        le=number("model.request_timeout_seconds_max"),
     )
     concurrent_requests: int = Field(default=1, ge=1, le=32)
     reasoning: bool = False

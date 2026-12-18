@@ -7,14 +7,29 @@ import json
 import os
 import re
 import time
+from collections import Counter
 from pathlib import Path
 from uuid import uuid4
 
 from PIL import Image
-from sqlalchemy import Column, Integer, MetaData, String, Table, delete, insert, select, update
+from sqlalchemy import (
+    Column,
+    Index,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    delete,
+    insert,
+    literal_column,
+    select,
+    update,
+)
+from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 
 from deep_harness.domain.images import IMAGE_TYPES, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS
 from deep_harness.domain.models import DomainError
+from deep_harness.domain.shell_contract import TERMINAL_TOOL
 from deep_harness.infrastructure import schema as s
 from deep_harness.infrastructure.session_management import deleting_sessions
 
@@ -31,6 +46,19 @@ artifacts = Table(
     Column("size", Integer, nullable=False),
     Column("sha256", String, nullable=False),
     Column("created_at", Integer, nullable=False),
+    Column("origin", String, nullable=False, default="upload"),
+    Column("workspace_path", String),
+    Column("source_path", String),
+    Column("root_kind", String),
+    Column("tool_call_id", String),
+)
+Index(
+    "ix_artifacts_deliverable_call",
+    artifacts.c.run_id,
+    artifacts.c.tool_call_id,
+    artifacts.c.workspace_path,
+    unique=True,
+    sqlite_where=artifacts.c.origin == "deliverable",
 )
 run_artifacts = Table(
     "run_artifacts",
@@ -39,10 +67,16 @@ run_artifacts = Table(
     Column("artifact_id", String, primary_key=True),
 )
 
+TEXT_KINDS = frozenset({"application/json"})
+
 
 def artifact_name(name):
     simple = re.sub(r"[\x00-\x1f\x7f/\\]", "_", name).strip().strip(".")
     return simple[:180] or "attachment"
+
+
+def is_text_kind(kind: str) -> bool:
+    return kind.startswith("text/") or kind in TEXT_KINDS or kind == "image/svg+xml"
 
 
 class ArtifactStore:
@@ -57,6 +91,12 @@ class ArtifactStore:
             raise DomainError("artifact_path", "Artifact storage must be a direct directory")
         async with self.store.transaction() as conn:
             await conn.run_sync(metadata.create_all)
+            try:
+                await conn.execute(select(artifacts.c.origin).limit(1))
+            except (OperationalError, ProgrammingError) as exc:
+                raise DomainError(
+                    "artifact_schema", "Artifact metadata requires a new state directory"
+                ) from exc
             rows = (
                 (await conn.execute(select(artifacts.c.id).where(artifacts.c.status == "pending")))
                 .scalars()
@@ -68,7 +108,20 @@ class ArtifactStore:
                         (self.root / (artifact_id + suffix)).unlink(missing_ok=True)
             await conn.execute(delete(artifacts).where(artifacts.c.status == "pending"))
 
-    async def publish(self, session_id, chunks, name, *, run_id=None, kind="attachment"):
+    async def publish(
+        self,
+        session_id,
+        chunks,
+        name,
+        *,
+        run_id=None,
+        kind="attachment",
+        origin="upload",
+        workspace_path=None,
+        source_path=None,
+        root_kind=None,
+        tool_call_id=None,
+    ):
         artifact_id = uuid4().hex
         pending_path = self.root / f"{artifact_id}.part"
         final_path = self.root / artifact_id
@@ -82,6 +135,11 @@ class ArtifactStore:
             size=0,
             sha256="",
             created_at=int(time.time()),
+            origin=origin,
+            workspace_path=workspace_path,
+            source_path=source_path,
+            root_kind=root_kind,
+            tool_call_id=tool_call_id,
         )
         async with self.store.transaction() as conn:
             await conn.execute(insert(artifacts).values(**row))
@@ -110,7 +168,15 @@ class ArtifactStore:
                     conn,
                     session_id,
                     "artifact.ready",
-                    {"artifact_id": artifact_id, "run_id": run_id, "kind": kind},
+                    {
+                        "artifact_id": artifact_id,
+                        "run_id": run_id,
+                        "kind": kind,
+                        "origin": origin,
+                        "name": row["name"],
+                        "workspace_path": workspace_path,
+                        "root_kind": root_kind,
+                    },
                 )
             committed = True
             return row
@@ -119,6 +185,63 @@ class ArtifactStore:
                 pending_path.unlink(missing_ok=True)
                 # Leave a published file for startup cleanup if the transaction outcome is unknown.
 
+    async def _existing_deliverable(self, run_id, tool_call_id, workspace_path):
+        if run_id is None or tool_call_id is None or workspace_path is None:
+            return None
+        async with self.store.engine.connect() as conn:
+            row = (
+                await conn.execute(
+                    select(artifacts).where(
+                        artifacts.c.origin == "deliverable",
+                        artifacts.c.run_id == run_id,
+                        artifacts.c.tool_call_id == tool_call_id,
+                        artifacts.c.workspace_path == workspace_path,
+                        artifacts.c.status == "ready",
+                    )
+                )
+            ).mappings().first()
+        return dict(row) if row is not None else None
+
+    async def publish_deliverable(
+        self,
+        session_id,
+        *,
+        run_id,
+        tool_call_id,
+        name,
+        kind,
+        workspace_path,
+        source_path,
+        root_kind,
+        content: bytes,
+    ):
+        found = await self._existing_deliverable(run_id, tool_call_id, workspace_path)
+        if found is not None:
+            return found
+
+        async def chunks():
+            yield content
+
+        try:
+            return await self.publish(
+                session_id,
+                chunks(),
+                name,
+                run_id=run_id,
+                kind=kind,
+                origin="deliverable",
+                workspace_path=workspace_path,
+                source_path=source_path,
+                root_kind=root_kind,
+                tool_call_id=tool_call_id,
+            )
+        except IntegrityError:
+            # Another writer registered the same tool-call target first.
+            found = await self._existing_deliverable(run_id, tool_call_id, workspace_path)
+            if found is not None:
+                return found
+            raise
+
     async def result(self, admission, content):
         await self.publish_text(admission, content, "result.txt", "result")
         messages = await self.store.history(admission.session_id, admission_id=admission.id)
@@ -126,7 +249,7 @@ class ArtifactStore:
             call["id"]
             for message in messages
             for call in message.get("tool_calls", [])
-            if call["name"] == "bash"
+            if call["name"] == TERMINAL_TOOL
         }
         for index, message in enumerate(messages):
             if message.get("tool_call_id") not in commands:
@@ -147,7 +270,7 @@ class ArtifactStore:
             yield content.encode("utf-8")
 
         return await self.publish(
-            admission.session_id, chunks(), name, run_id=admission.id, kind=kind
+            admission.session_id, chunks(), name, run_id=admission.id, kind=kind, origin="result"
         )
 
     async def get(self, artifact_id, *, session_id=None):
@@ -165,6 +288,43 @@ class ArtifactStore:
         if row is None or not path.is_file() or path.is_symlink():
             raise DomainError("artifact_not_found", "Artifact is not accessible")
         return dict(row), path
+
+    async def deliverables(self, session_id):
+        async with self.store.engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    select(artifacts)
+                    .where(
+                        artifacts.c.session_id == session_id,
+                        artifacts.c.status == "ready",
+                        artifacts.c.origin == "deliverable",
+                        artifacts.c.session_id.not_in(deleting_sessions()),
+                    )
+                    # created_at has second precision; rowid keeps same-second versions ordered.
+                    .order_by(
+                        artifacts.c.created_at.desc(),
+                        literal_column("artifacts.rowid").desc(),
+                    )
+                )
+            ).mappings().all()
+        items = [dict(row) for row in rows]
+        versions = Counter(item["workspace_path"] or item["name"] for item in items)
+        for item in items:
+            item["versions"] = versions[item["workspace_path"] or item["name"]]
+        return items
+
+    async def raw_text(self, artifact_id):
+        row, path = await self.get(artifact_id)
+        if row["origin"] != "deliverable":
+            raise DomainError("artifact_not_found", "Deliverable is not accessible")
+        if not is_text_kind(row["kind"]):
+            raise DomainError("artifact_not_text", "Deliverable cannot be previewed as text")
+        if row["size"] > self.max_upload_bytes:
+            raise DomainError("artifact_too_large", "Deliverable exceeds the preview size limit")
+        data = await asyncio.to_thread(path.read_bytes)
+        if len(data) != row["size"] or hashlib.sha256(data).hexdigest() != row["sha256"]:
+            raise DomainError("artifact_corrupt", "Stored deliverable failed its integrity check")
+        return data.decode("utf-8", errors="replace")
 
     async def publish_image(self, session_id, chunks, name):
         data = bytearray()
@@ -228,7 +388,7 @@ class ArtifactStore:
         remaining = 16_000
         for artifact_id in ids:
             row, path = await self.get(artifact_id, session_id=session_id)
-            if row["kind"] != "attachment":
+            if row["kind"] != "attachment" and row["origin"] != "deliverable":
                 raise DomainError("artifact_not_found", "Expected an uploaded attachment")
             excerpt = await asyncio.to_thread(read_excerpt, path, remaining)
             remaining -= len(excerpt)
@@ -242,7 +402,6 @@ def read_excerpt(path: Path, limit: int):
     if b"\x00" in data:
         return ""
     return data[:limit].decode("utf-8", errors="replace")
-
 
 
 def read_image(path):
@@ -266,7 +425,6 @@ def validate_image(data):
         raise DomainError("image_dimensions", "Image exceeds the pixel limit") from exc
     except (OSError, ValueError, SyntaxError) as exc:
         raise DomainError("image_format", "Expected a valid PNG or JPEG image") from exc
-
 
 
 def make_thumbnail(data):
