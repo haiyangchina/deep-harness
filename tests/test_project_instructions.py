@@ -53,7 +53,7 @@ async def test_deep_runtime_auto_loads_root_instructions_and_write_succeeds(tmp_
     try:
         app = await host.application("one")
         session = await app.create_session(
-            "create", "Use tools", engine="deep", harness="coding",
+            "create", "Use tools", engine="deep",
             permission_mode="full", full_access_acknowledged=True,
         )
         assert "project_instructions" not in session.tools
@@ -83,7 +83,7 @@ async def test_next_admission_reloads_updated_root_instructions(tmp_path):
     try:
         app = await host.application("one")
         session = await app.create_session(
-            "create", "Answer briefly", ("read",), engine="deep", harness="coding",
+            "create", "Answer briefly", ("read",), engine="deep",
         )
         first = await app.submit(session.id, "one", "first turn")
         await app.wait_idle()

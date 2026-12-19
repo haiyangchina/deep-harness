@@ -32,8 +32,6 @@ def report() -> dict:
                 FilesystemMiddleware,
             ).parameters,
         },
-        "execution_model": "single deepagents kernel; harness tier derives the frozen contract",
-        "deep_status": (
-            "unified execution kernel; harness tiers general/coding/research/research_web"
-        ),
+        "execution_model": "single deepagents kernel; a single unified contract for every session",
+        "deep_status": "unified execution kernel; no harness tiers",
     }

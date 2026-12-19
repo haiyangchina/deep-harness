@@ -247,19 +247,11 @@ web_research:
   max_chars: 8000
   max_chars_min: 1000
   max_chars_max: 32000
-harness_evidence:
-  source_max_length: 1000
-  observation_max_length: 4000
 harness_report:
   finalization_timeout_seconds: 420
-  # 保留历史覆盖配置的兼容性。Coding 可读文本直接交付。
-  repair_input_chars: 8000
-  repair_timeout_seconds: 20
-  summary_max_length: 8000
   evidence_max_length: 32
   changes_max_length: 32
   tests_max_length: 32
-  limitations_max_length: 32
   max_chars: 64000
 mcp:
   discovery_cache_seconds: 30

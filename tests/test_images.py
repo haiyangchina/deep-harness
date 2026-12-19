@@ -99,8 +99,8 @@ async def opened_project(tmp_path, model):
         await host.close()
 
 
-@pytest.mark.parametrize("harness", ["general", "research", "research_web", "coding"])
-async def test_images_reach_every_harness_and_remain_available_after_restart(tmp_path, harness):
+@pytest.mark.parametrize("engine", ["standard", "deep"])
+async def test_images_reach_every_engine_and_remain_available_after_restart(tmp_path, engine):
     model = build_model()
     async with opened_project(tmp_path, model) as host:
         app = await host.application("origin")
@@ -108,8 +108,7 @@ async def test_images_reach_every_harness_and_remain_available_after_restart(tmp
             "create",
             "Use the inputs",
             (),
-            harness=harness,
-            engine="standard" if harness == "general" else "deep",
+            engine=engine,
         )
         plain = await app.submit(session.id, "plain", "plain text")
         await app.wait_idle()
@@ -149,7 +148,7 @@ async def test_pending_image_approval_survives_backup_and_branch_preserves_owner
     async with opened_project(tmp_path, model) as host:
         app = await host.application("origin")
         session = await app.create_session(
-            "create", "Write", ("write",), engine="deep", harness="coding"
+            "create", "Write", ("write",), engine="deep"
         )
         other = await app.create_session("other", "Test isolation", ())
         data = picture()

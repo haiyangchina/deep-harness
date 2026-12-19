@@ -8,7 +8,6 @@ from filelock import FileLock, Timeout
 from jsonschema import Draft202012Validator
 
 from deep_harness.application.config import ExecutionSettings, load_telemetry_settings
-from deep_harness.application.harness_spec import normalize_harness
 from deep_harness.application.instance_config import WorkspaceSettings
 from deep_harness.application.jobs import ConfiguredStep, CreateJob, StagePlan
 from deep_harness.application.workspace import (
@@ -18,7 +17,7 @@ from deep_harness.application.workspace import (
 )
 from deep_harness.bootstrap import ProjectHost
 from deep_harness.domain.identity import fingerprint
-from deep_harness.domain.models import DomainError, is_coding_like
+from deep_harness.domain.models import DomainError
 from deep_harness.domain.shell_contract import TERMINAL_TOOL
 from deep_harness.infrastructure.connectors import HttpTools
 from deep_harness.infrastructure.web.projects import LocalProjects
@@ -269,21 +268,17 @@ class InstanceHost:
             model_id = body.model_id
             prompt = body.prompt
         model_id = model_id or self.models.default
-        harness = normalize_harness(body.harness)
-        # The unified tier needs a real LangChain chat model. Diagnostic/offline
-        # backends fall back to Standard even when they advertise tool_calls.
+        # The Deep kernel is the default. Diagnostic/offline backends fall back
+        # to Standard even when they advertise tool_calls.
+        engine = "deep"
         if (
-            harness != "general"
-            and "harness" not in body.model_fields_set
-            and (
-                not hasattr(self.models.get(model_id), "model")
-                or "tool_calls" not in self.models.capabilities(model_id)
-            )
+            not hasattr(self.models.get(model_id), "model")
+            or "tool_calls" not in self.models.capabilities(model_id)
         ):
-            harness = "general"
-        managed_coding = is_coding_like(harness) and self.workspaces[workspace_id].mode == "sandbox"
+            engine = "standard"
+        managed_coding = engine == "deep" and self.workspaces[workspace_id].mode == "sandbox"
         available = self.available_tools(workspace_id, managed_coding=managed_coding)
-        if is_coding_like(harness):
+        if engine == "deep":
             defaults = tuple(sorted(available))
         else:
             defaults = SANDBOX_CODING if managed_coding else ()
@@ -300,9 +295,8 @@ class InstanceHost:
             body.request_id,
             prompt,
             tools,
-            harness=harness,
             model_id=model_id,
-            engine="standard" if harness == "general" else "deep",
+            engine=engine,
             workspace_mode="copy" if managed_coding else None,
             verification_command=body.verification_command,
         )
@@ -387,7 +381,6 @@ class InstanceHost:
                 {
                     "id": name,
                     "label": row.label or name,
-                    "harness": row.harness,
                     "workflow": row.workflow,
                     "required_capabilities": sorted(row.required_capabilities),
                 }

@@ -13,7 +13,7 @@ from uuid import uuid4
 from filelock import FileLock, Timeout
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-from deep_harness.application.capabilities import HARNESSES, derive_grants
+from deep_harness.application.capabilities import derive_grants
 from deep_harness.application.coding_evidence import coding_evidence, reading_evidence
 from deep_harness.application.config import (
     ContextSettings,
@@ -25,7 +25,6 @@ from deep_harness.application.config import (
 from deep_harness.application.curation import CurationService, auto_curation_enabled
 from deep_harness.application.deliverables import MarkdownDeliveries
 from deep_harness.application.development_processes import DevelopmentProcesses
-from deep_harness.application.harness_spec import normalize_harness
 from deep_harness.application.hooks import HookBus
 from deep_harness.application.jobs import JobService
 from deep_harness.application.lifecycle import drain_tasks, mutation
@@ -43,7 +42,7 @@ from deep_harness.application.workspace import (
 from deep_harness.domain.context_policy import ContextPolicy
 from deep_harness.domain.identity import fingerprint
 from deep_harness.domain.images import MAX_IMAGES
-from deep_harness.domain.models import DomainError, is_coding_like
+from deep_harness.domain.models import DomainError
 from deep_harness.domain.shell_contract import TERMINAL_TOOL
 from deep_harness.infrastructure.archives import create_archive, restore_archive
 from deep_harness.infrastructure.artifacts import ArtifactStore
@@ -226,7 +225,6 @@ class ProfileApplication:
         prompt: str,
         tools: tuple[str, ...] | None = None,
         engine: str = "standard",
-        harness: str = "general",
         permission_mode: str = "ask",
         extensions: tuple[str, ...] = (),
         mcp_tools: tuple[str, ...] = (),
@@ -235,8 +233,7 @@ class ProfileApplication:
         workspace_mode=None,
         verification_command=None,
     ):
-        harness = normalize_harness(harness)
-        coding_like = is_coding_like(harness)
+        coding_like = engine == "deep"
         managed_sandbox = self.scope.server_mode == "sandbox" and workspace_mode == "copy"
         if (workspace_mode or verification_command) and (
             not coding_like or (self.scope.server_mode and not managed_sandbox)
@@ -253,13 +250,9 @@ class ProfileApplication:
             )
         if engine not in {"standard", "deep"}:
             raise DomainError("unknown_engine", "Requested engine is not supported")
-        if harness not in HARNESSES:
-            raise DomainError("unknown_harness", "Requested Deep harness is not supported")
-        if engine != "deep" and harness != "general":
-            raise DomainError("unknown_harness", "Specialized harness requires Deep engine")
         delegation_tools = {"delegate_task", "check_delegation", "merge_delegations"}
         if tools is None:
-            tools = derive_grants(harness, extensions, mcp_tools)
+            tools = derive_grants(extensions, mcp_tools)
             if engine != "deep":
                 tools = tuple(name for name in tools if name not in delegation_tools)
         if engine != "deep" and set(tools) & delegation_tools:
@@ -282,7 +275,6 @@ class ProfileApplication:
         mcp_catalog = await self.sessions.catalog_for(frozen_tools)
         snapshot_fields = {
             "engine": engine,
-            "harness": harness,
             "knowledge": frozen_knowledge,
             "mcp_catalog": mcp_catalog,
             "model_id": model_id,
@@ -300,7 +292,6 @@ class ProfileApplication:
             prompt=render_prompt_layered(prompt, knowledge),
             tools=frozen_tools,
             engine=engine,
-            harness=harness,
             permission_mode=permission_mode,
             runtime_snapshot=self.sessions.snapshot(frozen_tools, **snapshot_fields),
         )
@@ -627,10 +618,9 @@ class ProfileApplication:
             if kind == "coding"
             else {*READ_TOOLS, *(name for name in session.tools if name.startswith("mcp__"))}
         )
-        coding_research = is_coding_like(session.harness) and kind == "research"
+        coding_research = kind == "research"
         if coding_research:
             allowed = CODING_RESEARCH_TOOLS
-        child_harness = "general" if coding_research else kind
         prompt = session.prompt
         if coding_research:
             prompt += (
@@ -643,7 +633,6 @@ class ProfileApplication:
         snapshot = self.sessions.snapshot(
             tools,
             engine="deep",
-            harness=child_harness,
             mcp_catalog=mcp_bindings,
             model_id=parent["snapshot"].get("model_id") if parent else None,
             coding_task={**coding_task, "owner": session.id} if coding_task else None,
@@ -653,7 +642,6 @@ class ProfileApplication:
             delegation["id"],
             prompt=prompt,
             tools=tools,
-            harness=child_harness,
             permission_mode=session.permission_mode,
             snapshot=snapshot,
             task=call.arguments["task"],
@@ -960,7 +948,7 @@ class ProfileApplication:
                         runtime.deadline = clock() + remaining
                     result = await runtime.run(resume=resume)
             except TimeoutError:
-                if not deadline.expired() or runtime is None or not is_coding_like(session.harness):
+                if not deadline.expired() or runtime is None or session.engine != "deep":
                     raise
                 result = await runtime.partial_coding_result("execution_wall_limit")
         except asyncio.CancelledError:
@@ -1157,7 +1145,7 @@ class ProfileApplication:
             session = await self.store.get_session(session_id, "operator")
             binding = await self.sessions.policies.get(session.id)
             task = binding["snapshot"].get("coding_task") if binding else None
-            if not is_coding_like(session.harness) or not task or task.get("owner"):
+            if session.engine != "deep" or not task or task.get("owner"):
                 raise DomainError("process_denied", "This session does not own a task workspace")
             if self.scope.server_mode and (
                 not self.executor or task["mode"] != "copy" or TERMINAL_TOOL not in session.tools
@@ -1277,7 +1265,6 @@ class ProfileApplication:
                 self.sessions.snapshot(
                     session.tools,
                     engine=session.engine,
-                    harness=session.harness,
                     knowledge=knowledge,
                     mcp_catalog=catalog,
                     model_id=bound["snapshot"].get("model_id") if bound else None,
@@ -1327,7 +1314,7 @@ class ProfileApplication:
             session = await self.store.get_session(session_id, "operator")
             admission = await self.store.get_admission(admission_id, session_id)
             if (
-                not is_coding_like(session.harness)
+                session.engine != "deep"
                 or admission.status != "interrupted"
                 or not (admission.result or "").startswith(
                     (

@@ -77,7 +77,6 @@ async def test_two_worktrees_and_explicit_conflict_checked_delivery(tmp_path):
                 "Make a fix",
                 ("edit", "terminal"),
                 engine="deep",
-                harness="coding",
                 workspace_mode="worktree",
                 verification_command="echo passed",
                 permission_mode="full",
@@ -197,7 +196,6 @@ async def test_isolated_specialist_merges_through_patch_and_read_only_review(
             "create",
             "Use the configured team",
             engine="deep",
-            harness="coding",
             workspace_mode="copy",
             permission_mode="ask",
         )
@@ -246,7 +244,6 @@ async def test_development_process_has_live_output_and_durable_stop(tmp_path):
             "create",
             "Run a development command",
             engine="deep",
-            harness="coding",
             workspace_mode="copy",
         )
         pause = "Start-Sleep -Seconds 15" if os.name == "nt" else "sleep 15"
@@ -293,8 +290,7 @@ async def test_session_pauses_at_tool_boundary(tmp_path, coding):
     try:
         app = await host.application("default")
         session = await app.create_session(
-            "create", "Pause safely", ("write",), engine="deep" if coding else "standard",
-            harness="coding" if coding else "general", workspace_mode="copy" if coding else None,
+            "create", "Pause safely", ("write",), engine="deep" if coding else "standard", workspace_mode="copy" if coding else None,
             permission_mode="full", full_access_acknowledged=True,
         )
         admission = await app.submit(session.id, "run", "Write file")
@@ -345,7 +341,7 @@ async def test_operator_verifier_runs_when_agent_omits_it(tmp_path):
     try:
         app = await host.application("default")
         session = await app.create_session(
-            "create", "Finish the task", ("terminal",), engine="deep", harness="coding",
+            "create", "Finish the task", ("terminal",), engine="deep",
             workspace_mode="copy", verification_command="echo operator-verifier",
         )
         admission = await app.submit(session.id, "run", "Summarize only")
@@ -395,11 +391,11 @@ async def test_stalled_isolation_does_not_block_default_coding_and_can_be_cancel
     try:
         app = await host.application("default")
         isolate = await app.create_session(
-            "isolate", "Use project tools", ("read",), engine="deep", harness="coding",
+            "isolate", "Use project tools", ("read",), engine="deep",
             workspace_mode="auto",
         )
         local = await app.create_session(
-            "local", "Use project tools", ("read",), engine="deep", harness="coding",
+            "local", "Use project tools", ("read",), engine="deep",
         )
         queued = await app.submit(isolate.id, "first", "Summarize the project")
         await asyncio.wait_for(worker_started.wait(), timeout=10)
@@ -444,7 +440,7 @@ async def test_busy_prepare_retries_without_stealing_or_replaying_a_claim(tmp_pa
     try:
         app = await host.application("default")
         session = await app.create_session(
-            "create", "Use project tools", ("read",), engine="deep", harness="coding",
+            "create", "Use project tools", ("read",), engine="deep",
             workspace_mode="auto",
         )
         async with lease(project):
@@ -485,7 +481,7 @@ async def test_default_coding_write_waits_on_the_cross_profile_project_lease(tmp
         first = await host.application("first")
         second = await host.application("second")
         session = await second.create_session(
-            "create", "Use project tools", ("write",), engine="deep", harness="coding",
+            "create", "Use project tools", ("write",), engine="deep",
             permission_mode="full", full_access_acknowledged=True,
         )
         async with task_workspaces.workspace_lease(first.scope.workspace):

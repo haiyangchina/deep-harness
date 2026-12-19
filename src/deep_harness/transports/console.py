@@ -10,7 +10,6 @@ from pathlib import Path
 from uuid import uuid4
 
 from deep_harness.application.capabilities import derive_grants
-from deep_harness.application.harness_spec import normalize_harness
 from deep_harness.application.workspace import PROJECT_PROMPT
 from deep_harness.domain.images import MAX_IMAGE_BYTES, MAX_IMAGES
 from deep_harness.domain.models import DomainError
@@ -37,19 +36,12 @@ async def select_session(app, args):
         ):
             raise DomainError("immutable_grants", "Existing session tool grants cannot be changed")
         session = await app.store.get_session(args.session, "operator")
-        if args.harness and args.harness != session.harness:
-            raise DomainError("immutable_harness", "Existing session harness cannot be changed")
         return session
-    # A single unified harness: all tools are granted and --read-only / per-tool
-    # extension flags are accepted only for wire compatibility.
-    if args.harness is None:
-        harness = "unified" if hasattr(app.model, "model") else "general"
-    else:
-        harness = normalize_harness(args.harness)
-    tools = derive_grants(harness, (), args.mcp_tool)
-    # The execution kernel is derived from the harness tier, never chosen by the
-    # operator. Specialised tiers require the unified deepagents kernel.
-    engine = "deep" if harness != "general" else "standard"
+    # A single unified kernel: all tools are granted. The engine follows the
+    # model capability: a real LangChain chat model selects Deep, otherwise
+    # the diagnostic Standard path is used.
+    engine = "deep" if hasattr(app.model, "model") else "standard"
+    tools = derive_grants((), args.mcp_tool)
     if engine != "deep":
         tools = tuple(
             name for name in tools
@@ -60,7 +52,6 @@ async def select_session(app, args):
         PROJECT_PROMPT,
         tools,
         engine=engine,
-        harness=harness,
         permission_mode=args.permission_mode or "ask",
         full_access_acknowledged=args.acknowledge_full_access,
         workspace_mode=args.workspace_mode,

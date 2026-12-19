@@ -124,7 +124,6 @@ class AgentDefinition(Settings):
     model: Identifier | None = None
     tools: tuple[str, ...] = ()
     required_capabilities: frozenset[Capability] = frozenset({"text"})
-    harness: Literal["general", "coding", "research", "research_web", "unified"] = "general"
     workflow: Identifier | None = None
 
 

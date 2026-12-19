@@ -230,14 +230,11 @@ class BusinessStore:
         prompt: str,
         tools: tuple[str, ...],
         engine: str = "standard",
-        harness: str = "general",
         permission_mode: str = "ask",
         runtime_snapshot: dict | None = None,
     ) -> Session:
         tools = tuple(sorted(set(tools)))
         creation = {"prompt": prompt, "tools": tools, "engine": engine}
-        if harness != "general":
-            creation["harness"] = harness
         creation["permission_mode"] = permission_mode
         digest = fingerprint(creation)
         async with self.transaction() as conn:
@@ -292,7 +289,6 @@ class BusinessStore:
                 prompt=prompt,
                 tools=list(tools),
                 engine=engine,
-                harness=harness,
                 permission_mode=permission_mode,
                 permission_revision=0,
             )
@@ -315,7 +311,6 @@ class BusinessStore:
             row["prompt"],
             tuple(row["tools"]),
             row["engine"],
-            row["harness"],
             row["permission_mode"],
             row.get("permission_revision", 0),
         )

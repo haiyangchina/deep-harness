@@ -673,7 +673,7 @@ async def test_web_managed_coding_edits_and_shell_share_persistent_copy(tmp_path
         ) as client,
     ):
         created = await client.post(f"{BASE}/sessions", json={
-            "request_id": "create", "harness": "coding", "verification_command": command,
+            "request_id": "create", "verification_command": command,
         })
         assert created.status_code == 200, created.text
         sid = created.json()["id"]

@@ -174,7 +174,7 @@ export function SessionList({ ready, open }: { ready: boolean; open: (id: string
         <button type="button" className="session-open" onClick={() => open(session.id)}>
           <span aria-hidden="true">{session.pinned ? '⌖' : '◇'}</span>
           <div><span className="session-title" title={sessionTitle(session)}>{sessionTitle(session)}</span>
-            <small>{session.harness}{session.pinned ? ' · 已置顶' : ''}</small></div>
+            <small>{session.engine === 'deep' ? 'Deep' : 'Standard'}{session.pinned ? ' · 已置顶' : ''}</small></div>
         </button>
         <button type="button" className="session-more" aria-label={`${sessionTitle(session)} 的会话操作`}
           aria-haspopup="menu" aria-expanded={menu?.session.id === session.id} disabled={busy}

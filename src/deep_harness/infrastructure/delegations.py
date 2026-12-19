@@ -69,7 +69,6 @@ class DelegationLedger:
         *,
         prompt,
         tools,
-        harness,
         snapshot,
         task,
         permission_mode="ask",
@@ -91,7 +90,7 @@ class DelegationLedger:
                     "admission_id": row["child_admission_id"],
                 }
             session_id, admission_id = str(uuid4()), str(uuid4())
-            creation = {"prompt": prompt, "tools": tools, "engine": "deep", "harness": harness}
+            creation = {"prompt": prompt, "tools": tools, "engine": "deep"}
             await conn.execute(
                 insert(s.sessions).values(
                     id=session_id,
@@ -102,7 +101,6 @@ class DelegationLedger:
                     prompt=prompt,
                     tools=list(tools),
                     engine="deep",
-                    harness=harness,
                     permission_mode=permission_mode,
                 )
             )

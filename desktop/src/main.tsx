@@ -456,7 +456,7 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
     setImages(result.images)
     if (result.error) report(result.error)
   }
-  const taskReport = ['coding', 'unified'].includes(status?.session.harness ?? '') &&
+  const taskReport = status?.session.engine === 'deep' &&
     latest?.status === 'completed'
     ? readCodingReport(latest.result)
     : null
@@ -478,7 +478,7 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
     (workspacePhase === 'workspace.preparing' || workspacePhase === 'workspace.baseline')
   const retryWorkspace = interrupted?.generation === 0 &&
     /^Workspace preparation stopped \[(workspace_busy|workspace_timeout)\]$/.test(interrupted.result ?? '')
-  const retrySummary = ['coding', 'unified'].includes(status?.session.harness ?? '') && !status?.job_id &&
+  const retrySummary = status?.session.engine === 'deep' && !status?.job_id &&
     /^部分结果 \[(coding_finalization|coding_finalization_timeout|coding_finalization_tool_request|budget_exhausted)\]/.test(interrupted?.result ?? '')
   const workspaceAction = (admissionId: string, action: 'retry-workspace' | 'retry-summary') =>
     void perform(async () => {
@@ -568,7 +568,7 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
               : sessionId ? `会话 ${sessionId.slice(0, 10)}` : '开始新的工作'}</p>
           </div>
           <span className="chip">
-            {status?.session.harness ?? 'Ollama'}
+            {status?.session.engine === 'deep' ? 'Deep' : status?.session.engine === 'standard' ? 'Standard' : 'Ollama'}
           </span>
           {sessionId && <HistorySearch key={sessionId} sessionId={sessionId} />}
         </header>

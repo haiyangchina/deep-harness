@@ -99,7 +99,10 @@ async def test_modes_control_workspace_write_and_external_read(tmp_path, engine,
             await app.wait_idle()
         done = await app.store.get_admission(admission.id, session.id)
         assert done.status == "completed"
-        result = [json.loads(value) for value in json.loads(done.result)]
+        if engine == "deep":
+            result = [json.loads(value) for value in json.loads(json.loads(done.result)["summary"])]
+        else:
+            result = [json.loads(value) for value in json.loads(done.result)]
         assert result[1]["content"] == "outside evidence"
         assert result[2]["content"] == "inside"
     finally:

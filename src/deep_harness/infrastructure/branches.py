@@ -45,7 +45,6 @@ class BranchLedger:
                 prompt=source.prompt,
                 tools=list(source.tools),
                 engine=source.engine,
-                harness=source.harness,
                 permission_mode=source.permission_mode,
                 permission_revision=0,
             )

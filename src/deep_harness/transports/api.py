@@ -13,11 +13,10 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from deep_harness.application.capabilities import manifest
-from deep_harness.application.harness_spec import normalize_harness
 from deep_harness.application.jobs import CreateJob, JobBudget
 from deep_harness.application.workspace import PROJECT_PROMPT
 from deep_harness.domain.images import MAX_IMAGES
-from deep_harness.domain.models import DomainError, Harness, WorkspaceMode
+from deep_harness.domain.models import DomainError, WorkspaceMode
 from deep_harness.domain.plan import PLAN_MODE_READ_TOOLS, Plan, PlanStep, is_plan_read_tool
 from deep_harness.runtime.inference import usage_totals
 from deep_harness.server_config import number
@@ -39,7 +38,7 @@ class CreateSession(RequestModel):
     request_id: str = Field(min_length=1, max_length=number("api.request_id_max_length"))
     prompt: str = Field(default=PROJECT_PROMPT, max_length=number("api.prompt_max_length"))
     tools: tuple[str, ...] | None = None
-    harness: Harness = "unified"
+    engine: Literal["standard", "deep"] | None = None
     permission_mode: Literal["ask", "auto", "full"] | None = None
     extensions: tuple[str, ...] = ()
     mcp_tools: tuple[str, ...] = ()
@@ -90,26 +89,27 @@ class ForkSession(RequestModel):
 
 
 async def create_local_session(service, body):
-    harness = normalize_harness(body.harness)
-    # An omitted harness on an offline/diagnostic host keeps the Standard path.
-    # Explicit tier requests are honored and normalized by the backend.
-    if "harness" not in body.model_fields_set and harness != "general":
+    # The Deep kernel is the default. An explicit engine wins; otherwise a
+    # diagnostic/offline host without a real LangChain chat model falls back to
+    # the Standard path.
+    engine = getattr(body, "engine", None) or "deep"
+    if getattr(body, "engine", None) is None:
         models = getattr(service.sessions, "models", None)
+        model_id = getattr(body, "model_id", None)
         if models is None:
             model = getattr(service.sessions, "model", None)
             if not hasattr(model, "model"):
-                harness = "general"
+                engine = "standard"
         elif (
-            not hasattr(models.get(body.model_id), "model")
-            or "tool_calls" not in models.capabilities(body.model_id)
+            not hasattr(models.get(model_id), "model")
+            or "tool_calls" not in models.capabilities(model_id)
         ):
-            harness = "general"
+            engine = "standard"
     return await service.create_session(
         body.request_id,
         body.prompt,
         body.tools,
-        engine="deep" if harness != "general" else "standard",
-        harness=harness,
+        engine=engine,
         permission_mode=body.permission_mode or "ask",
         extensions=body.extensions,
         mcp_tools=body.mcp_tools,
@@ -182,8 +182,7 @@ def create_api(host, token: str, *, workspace_id=None) -> FastAPI:
 
     @app.get("/health")
     async def health():
-        # is described by the four tiers instead.
-        return {"status": "ok", "stage": "development", "harnesses": list(manifest()["harnesses"])}
+        return {"status": "ok", "stage": "development", "engines": ["standard", "deep"]}
 
     @app.get("/profiles/{profile_id}/jobs", dependencies=[Depends(authenticate)])
     async def list_jobs(profile_id: str):

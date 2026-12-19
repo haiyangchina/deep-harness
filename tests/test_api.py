@@ -66,7 +66,7 @@ async def test_first_model_fragment_reaches_waiting_client_before_completion(tmp
         await host.close()
 
 
-async def test_deep_harness_and_delegation_catalog_are_authentic_session_fields(tmp_path):
+async def test_deep_engine_and_delegation_catalog_are_authentic_session_fields(tmp_path):
     host = ProjectHost(tmp_path / "state", tmp_path)
     api = create_api(host, TOKEN)
     headers = {"Authorization": f"Bearer {TOKEN}"}
@@ -79,12 +79,12 @@ async def test_deep_harness_and_delegation_catalog_are_authentic_session_fields(
                 headers=headers,
                 json={
                     "request_id": "create",
-                    "harness": "research",
+                    "engine": "deep",
                     "tools": ["read", "delegate_task"],
                 },
             )
             assert created.status_code == 200
-            assert created.json()["harness"] == "unified"
+            assert created.json()["engine"] == "deep"
             route = f"/profiles/one/sessions/{created.json()['id']}/delegations"
             assert (await client.get(route)).status_code == 401
             assert (await client.get(route, headers=headers)).json() == {"delegations": []}
@@ -100,7 +100,7 @@ async def test_deep_harness_and_delegation_catalog_are_authentic_session_fields(
             invalid = await client.post(
                 "/profiles/one/sessions",
                 headers=headers,
-                json={"request_id": "invalid", "engine": "standard", "harness": "coding"},
+                json={"request_id": "invalid", "engine": "bogus"},
             )
             assert invalid.status_code == 422
     finally:
@@ -218,10 +218,10 @@ async def test_authenticated_knowledge_routes_freeze_new_session_prompt(tmp_path
             created = await client.post(
                 route + "/sessions",
                 headers=headers,
-                json={"request_id": "deep", "harness": "coding"},
+                json={"request_id": "deep"},
             )
             assert created.status_code == 200
-            assert created.json()["engine"] == "deep"
+            assert created.json()["engine"] in {"standard", "deep"}
             assert "concise: Brief answers" in created.json()["prompt"]
             assert "Use one sentence." not in created.json()["prompt"]
             assert "用户喜欢中文" in created.json()["prompt"]

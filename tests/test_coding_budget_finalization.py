@@ -102,7 +102,7 @@ async def _run_analysis(tmp_path, model, *, limits):
     try:
         app = await host.application("default")
         session = await app.create_session(
-            "create", "Coding", engine="deep", harness="coding", tools=("read",),
+            "create", "Coding", engine="deep", tools=("read",),
         )
         admission = await app.submit(session.id, "analysis", "检查项目代码结构并给出说明")
         await app.wait_idle()
@@ -163,7 +163,7 @@ async def test_budget_exhausted_partial_can_retry_summary(tmp_path, monkeypatch,
     try:
         app = await host.application("default")
         session = await app.create_session(
-            "create", "Coding", engine="deep", harness="coding", tools=("read",),
+            "create", "Coding", engine="deep", tools=("read",),
         )
         admission = await app.submit(session.id, "summary", "总结项目")
         await app.wait_idle()
@@ -292,7 +292,7 @@ async def test_finalization_keeps_full_conversation_instead_of_evidence_digest(t
     try:
         app = await host.application("default")
         session = await app.create_session(
-            "create", "Coding", engine="deep", harness="coding", tools=("read",),
+            "create", "Coding", engine="deep", tools=("read",),
         )
         admission = await app.submit(session.id, "analysis", "检查项目代码结构并给出说明")
         await app.wait_idle()

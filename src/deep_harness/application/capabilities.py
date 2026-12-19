@@ -12,8 +12,7 @@ backend policy, HTTP manifest, CLI and desktop UI all read one description.
 from dataclasses import asdict, dataclass
 from typing import Literal
 
-from deep_harness.application.harness_spec import HARNESSES, PUBLIC_HARNESSES, spec_for
-from deep_harness.application.harness_spec import manifest as harness_manifest
+from deep_harness.domain.context_policy import KERNEL_VERSION
 from deep_harness.domain.models import DomainError
 from deep_harness.domain.shell_contract import TERMINAL_TOOL
 
@@ -156,11 +155,8 @@ ALL_BUILTIN_TOOLS: frozenset[str] = frozenset({
     "context_pack", "task_plan", "load_skill",
 })
 
-# Harness names and tier attributes come from harness_spec, the single source of
-# truth. derive_grants(), session creation, CLI and HTTP all enforce the same rule.
-READ_ONLY_HARNESSES: frozenset[str] = frozenset(
-    spec.key for spec in (spec_for(name) for name in HARNESSES) if spec.read_only
-)
+# The built-in tool set is identical for every session. Approval policy,
+# workspace boundaries and the effect ledger are the safety boundary.
 
 MUTATING_EXTENSIONS = frozenset(
     {
@@ -269,8 +265,8 @@ PERMISSION_MODES: tuple[PermissionModeSpec, ...] = (
 )
 
 HARD_BOUNDARIES: tuple[str, ...] = (
-    "运行状态目录对所有档位一律拒绝，full 也不例外",
-    "所有会话授予同一份完整内置工具集，不再有只读研究档位；权限批准是唯一的安全边界",
+    "运行状态目录对所有引擎一律拒绝，full 也不例外",
+    "所有会话授予同一份完整内置工具集，权限批准是唯一的安全边界",
     "工具集在创建会话时固定为全集；切换批准模式不改写历史消息或模型快照",
     "未知执行结果不自动重试，子任务继承受限交集",
     "批准记录按调用与参数 digest 独立保存，复用只在同一轮任务内按作用域生效",
@@ -309,12 +305,12 @@ def permission_policy() -> dict:
     }
 
 
-def derive_grants(harness, extensions=(), mcp_tools=()):
+def derive_grants(extensions=(), mcp_tools=()):
     """Derive the tool grant for a new session.
 
-    Every harness now grants the same complete built-in tool set: there are no
-    read-only tiers and tool selection is not a user choice. Safety is enforced
-    by the approval policy and path boundaries, not by withholding tools.
+    Every session grants the same complete built-in tool set: there are no
+    tiers and tool selection is not a user choice. Safety is enforced by the
+    approval policy and path boundaries, not by withholding tools.
     ``mcp_tools`` are added only when explicitly configured for the workspace.
     """
     granted = set(ALL_BUILTIN_TOOLS)
@@ -349,14 +345,11 @@ def manifest():
         "core_tools": list(CORE_TOOLS),
         "read_only_core": list(READ_ONLY_CORE),
         "all_builtin_tools": sorted(ALL_BUILTIN_TOOLS),
-        "harnesses": list(PUBLIC_HARNESSES),
-        "read_only_harnesses": [],
         "extensions": list(EXTENSION_TOOLS),
         "coding_session_tools": list(CODING_SESSION_TOOLS),
         "access_scopes": permission_policy()["access_scopes"],
         "permission_modes": permission_policy()["modes"],
         "permission_policy": permission_policy(),
         "hard_boundaries": list(HARD_BOUNDARIES),
-        "harness_specs": harness_manifest()["specs"],
-        "context_policy": harness_manifest()["context_policy"],
+        "context_policy": KERNEL_VERSION,
     }

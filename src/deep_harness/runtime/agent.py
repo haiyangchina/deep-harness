@@ -7,8 +7,7 @@ from deepagents.profiles import (
     register_harness_profile,
 )
 
-from deep_harness.application.harness_spec import spec_for
-from deep_harness.runtime.harnesses import HarnessReport, harness_prompt
+from deep_harness.runtime.kernel import system_prompt
 
 
 def register_profile(provider: str, model_name: str) -> None:
@@ -29,13 +28,8 @@ def register_profile(provider: str, model_name: str) -> None:
     )
 
 
-def response_format_for(harness: str):
-    """Specialised harnesses finish with a JSON HarnessReport; general does not."""
-    return HarnessReport if spec_for(harness).report else None
-
-
-def system_prompt_for(base_prompt: str, harness: str) -> str:
-    return harness_prompt(base_prompt, harness)
+def system_prompt_for(base_prompt: str) -> str:
+    return system_prompt(base_prompt)
 
 
 def filesystem_middleware(backend) -> FilesystemMiddleware:
@@ -61,5 +55,5 @@ SUBAGENT_GUIDES: dict[str, str] = {
 
 
 def specialist_guide(kind: str) -> str:
-    """The frozen child prompt for a delegation kind declared in HarnessSpec."""
+    """The frozen child prompt for a delegation kind (research/coding/review)."""
     return SUBAGENT_GUIDES[kind]

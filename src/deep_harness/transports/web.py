@@ -20,7 +20,7 @@ from deep_harness.application.instance_config import is_loopback
 from deep_harness.application.jobs import CreateJob, JobBudget
 from deep_harness.application.workspace import PROJECT_PROMPT
 from deep_harness.domain.images import MAX_IMAGES
-from deep_harness.domain.models import DomainError, Harness, WorkspaceMode
+from deep_harness.domain.models import DomainError, WorkspaceMode
 from deep_harness.runtime.inference import usage_totals
 from deep_harness.server_config import number
 from deep_harness.transports.events import stream_events
@@ -49,8 +49,8 @@ class WebSession(RequestModel):
     model_id: str | None = Field(default=None, max_length=48)
     agent_id: str | None = Field(default=None, max_length=48)
     prompt: str = Field(default=PROJECT_PROMPT, min_length=1, max_length=16000)
-    harness: Harness = "unified"
     tools: tuple[str, ...] | None = Field(default=None, max_length=64)
+    engine: Literal["standard", "deep"] | None = None
     verification_command: str | None = Field(default=None, min_length=1, max_length=4096)
     permission_mode: Literal["ask", "auto", "full"] | None = None
     extensions: tuple[str, ...] = ()

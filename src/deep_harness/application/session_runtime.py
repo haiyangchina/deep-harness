@@ -9,7 +9,6 @@ from deep_harness.domain.identity import fingerprint
 from deep_harness.domain.models import DomainError
 from deep_harness.infrastructure.branches import BranchLedger
 from deep_harness.infrastructure.policies import PolicyLedger
-from deep_harness.runtime.harnesses import harness_contract
 
 SNAPSHOT_VERSION = 7
 
@@ -57,7 +56,6 @@ class SessionRuntime:
         tools,
         *,
         engine="standard",
-        harness="general",
         knowledge=None,
         mcp_catalog=None,
         model_id=None,
@@ -103,9 +101,6 @@ class SessionRuntime:
                 result["web"].pop("pi_providers", None)
         if knowledge is not None:
             result["knowledge"] = knowledge
-        if harness != "general":
-            result["harness"] = harness
-            result["harness_contract"] = harness_contract(harness)
         mcp_names = [name for name in tools if name.startswith("mcp__")]
         if mcp_names:
             result["mcp_bindings"] = {name: mcp_catalog[name] for name in mcp_names}
@@ -171,7 +166,6 @@ class SessionRuntime:
         current = self.snapshot(
             session.tools,
             engine=session.engine,
-            harness=session.harness,
             knowledge=knowledge,
             mcp_catalog=catalog,
             model_id=saved.get("model_id"),
@@ -197,7 +191,6 @@ class SessionRuntime:
             current = self.snapshot(
                 status["session"].tools,
                 engine=status["session"].engine,
-                harness=status["session"].harness,
                 knowledge=knowledge,
                 mcp_catalog=catalog,
                 model_id=saved.get("model_id"),

@@ -20,7 +20,7 @@ export interface ServerCatalog {
   default_model: string
   workspaces: ServerWorkspace[]
   models: { id: string; label: string; configured: boolean }[]
-  agents: { id: string; label: string; harness: string; workflow: string | null }[]
+  agents: { id: string; label: string; workflow: string | null }[]
   tools: string[]
   local_projects: boolean
   project_sandbox: boolean
@@ -89,7 +89,6 @@ export interface Session {
   pinned_at?: string | null
   metadata_revision?: number
   engine: string
-  harness: string
   tools: string[]
   permission_mode: PermissionMode
   permission_revision?: number

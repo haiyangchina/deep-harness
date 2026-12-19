@@ -223,7 +223,6 @@ async def test_architecture_request_offers_write_and_registers_mermaid_deliverab
             "Analyze the project architecture",
             ("read", "read_files", "list_files", "write"),
             engine="deep",
-            harness="unified",
             permission_mode="full",
             full_access_acknowledged=True,
         )

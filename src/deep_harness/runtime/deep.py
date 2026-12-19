@@ -27,7 +27,6 @@ from deep_harness.application.config import (
     load_context_settings,
     load_stop_gate_settings,
 )
-from deep_harness.application.harness_spec import spec_for
 from deep_harness.application.project_instructions import with_project_instructions
 from deep_harness.application.shell import resolve_shell_contract
 from deep_harness.application.tools import LOCAL_READS, ToolGateway, tool_definitions
@@ -38,7 +37,7 @@ from deep_harness.application.workspace import (
 )
 from deep_harness.domain.context_policy import ContextPolicy
 from deep_harness.domain.identity import fingerprint
-from deep_harness.domain.models import DomainError, ToolCall, is_coding_like
+from deep_harness.domain.models import DomainError, ToolCall
 from deep_harness.domain.orchestration import (
     adversarial_plan,
     mode_prompt_suffix,
@@ -74,7 +73,7 @@ from deep_harness.runtime.guard import (
     finalization_instruction,
     finalization_timeout,
 )
-from deep_harness.runtime.harnesses import coding_report_body, parse_report
+from deep_harness.runtime.kernel import report_body
 from deep_harness.runtime.images import user_message
 from deep_harness.runtime.inference import normalized_usage
 from deep_harness.runtime.models import LangChainModel, to_langchain
@@ -146,9 +145,7 @@ class HarnessRuntime:
         self.runtime_state = RuntimeState()
         self.context_settings = context_settings or load_context_settings()
         self.policy = ContextPolicy.from_settings(self.context_settings)
-        if self.coding_workspace is None and is_coding_like(session.harness) and (
-            not scope.server_mode or scope.task_workspace
-        ):
+        if self.coding_workspace is None and (not scope.server_mode or scope.task_workspace):
             self.coding_workspace = CodingWorkspace(scope, claim.admission.id)
         if frozen_tools is not None:
             self.tool_specs = list(frozen_tools)
@@ -188,7 +185,7 @@ class HarnessRuntime:
             raise DomainError("deep_model", "Model provider identity is required")
         register_profile(provider, model_name)
         backend = StateBackend()
-        prompt = system_prompt_for(session.prompt, session.harness)
+        prompt = system_prompt_for(session.prompt)
         prompt = with_project_instructions(prompt, self.scope.workspace, self.gateway.path)
         if verification_command:
             prompt += (
@@ -196,14 +193,13 @@ class HarnessRuntime:
                 "workspace root after edits with purpose=verify: "
                 + json.dumps(verification_command, ensure_ascii=False)
             )
-        if is_coding_like(session.harness):
-            prompt += (
-                "\napply_patch accepts a single file or a batch. To delete a UTF-8 file, "
-                "supply its hash and a full deletion patch with +++ /dev/null. "
-                "Run a focused, separate terminal command with purpose=verify after all "
-                "edits. Do not report verified completion without that evidence."
-            )
-        if is_coding_like(session.harness) and "delegate_task" in session.tools:
+        prompt += (
+            "\napply_patch accepts a single file or a batch. To delete a UTF-8 file, "
+            "supply its hash and a full deletion patch with +++ /dev/null. "
+            "Run a focused, separate terminal command with purpose=verify after all "
+            "edits. Do not report verified completion without that evidence."
+        )
+        if "delegate_task" in session.tools:
             prompt += (
                 "\nUse synchronous read-only research specialists for investigation and review "
                 "when their findings are needed in this turn. Use a synchronous coding specialist "
@@ -214,7 +210,7 @@ class HarnessRuntime:
                 "merge their registered patches using merge_delegations when granted. "
                 "Use background only for independent research that may finish after this turn."
             )
-        if is_coding_like(session.harness) and "read_files" in session.tools:
+        if "read_files" in session.tools:
             prompt += (
                 " For an overview, use list_files with recursive=false, then read_files "
                 "to inspect manifests and entry_candidates in the same batch. Summarize as "
@@ -223,7 +219,7 @@ class HarnessRuntime:
                 "for build, test, or explicitly requested shell commands. "
                 "Leave credentials out of project overviews."
             )
-        if is_coding_like(session.harness) and "search_files" in session.tools:
+        if "search_files" in session.tools:
             prompt += (
                 " Start source text searches and code location with search_files. "
                 "Narrow the query or scope when needed, then use read_files to verify matches. "
@@ -308,15 +304,9 @@ class HarnessRuntime:
                         raise DomainError(
                             "delegation_mode", "Isolated implementation requires a managed task"
                         )
-                    if arguments["kind"] == "review" and not is_coding_like(self.session.harness):
-                        raise DomainError("delegation_kind", "Review requires a coding task")
-                    if self.session.harness != "general" and arguments["kind"] not in spec_for(
-                        self.session.harness
-                    ).subagents:
-                        raise DomainError("delegation_kind", "Specialist is outside this harness")
-                    if is_coding_like(self.session.harness) and arguments.get("background") and (
-                        arguments["kind"] in {"coding", "review"}
-                    ):
+                    if arguments["kind"] not in {"research", "coding", "review"}:
+                        raise DomainError("delegation_kind", "Specialist is outside this kernel")
+                    if arguments.get("background") and (arguments["kind"] in {"coding", "review"}):
                         raise DomainError(
                             "delegation_mode",
                             "Use synchronous specialists for implementation and review.",
@@ -416,7 +406,7 @@ class HarnessRuntime:
         )
 
     async def _merge_call(self, call):
-        if not is_coding_like(self.session.harness) or not self.scope.task_workspace:
+        if not self.scope.task_workspace:
             raise DomainError("delegation_mode", "Merging requires an isolated coding task")
         manager = TaskWorkspaces(self.scope)
         files = []
@@ -480,12 +470,8 @@ class HarnessRuntime:
             guide = f"{guide}\n\n{suffix}"
         if kind == "coding":
             allowed = CODING_TOOLS
-        elif is_coding_like(self.session.harness):
-            allowed = CODING_RESEARCH_TOOLS
         else:
-            allowed = {
-                *READ_TOOLS, *(name for name in self.session.tools if name.startswith("mcp__"))
-            }
+            allowed = CODING_RESEARCH_TOOLS
         child_tools = tuple(sorted(allowed.intersection(self.session.tools)))
         if isolated:
             child_tools = tuple(name for name in child_tools if name != TERMINAL_TOOL)
@@ -493,7 +479,6 @@ class HarnessRuntime:
             self.session,
             prompt=f"{self.session.prompt}\n\n{guide}",
             tools=child_tools,
-            harness="general",
         )
         child = HarnessRuntime(
             session=child_session,
@@ -703,7 +688,7 @@ class HarnessRuntime:
                 "status": verification_status, "receipt": verifier,
                 "required_command": self.verification_command,
             }
-        summary = coding_report_body(answer)
+        summary = report_body(answer)
         reads = evidence["reads"]
         if not summary:
             summary = (
@@ -872,8 +857,7 @@ class HarnessRuntime:
         history = checkpoint.values.get("messages", [])
         admission_message_id = f"{self.claim.admission.id}:user"
         if (
-            is_coding_like(self.session.harness)
-            and not checkpoint.next
+            not checkpoint.next
             and history
             and isinstance(history[-1], AIMessage)
             and not history[-1].tool_calls
@@ -881,9 +865,7 @@ class HarnessRuntime:
         ):
             answer = history[-1].content
         else:
-            if is_coding_like(self.session.harness) and await self.executions.report_pending(
-                self.claim.admission
-            ):
+            if await self.executions.report_pending(self.claim.admission):
                 raise DomainError("harness_output", "Coding graph checkpoint is unavailable")
             if resume:
                 value = resume_command(checkpoint)
@@ -902,11 +884,9 @@ class HarnessRuntime:
             try:
                 result = await self.graph.ainvoke(value, config=self.config, durability="sync")
             except GraphRecursionError:
-                if not is_coding_like(self.session.harness):
-                    raise
                 return await self.partial_coding_result("graph_step_limit")
             except DomainError as exc:
-                if not is_coding_like(self.session.harness) or exc.code not in {
+                if exc.code not in {
                     "budget_exhausted", "coding_finalization_timeout",
                     "coding_finalization_tool_request", "coding_read_tool_denied",
                     "context_budget_exhausted",
@@ -947,13 +927,10 @@ class HarnessRuntime:
                     "handoff": handoff,
                 }
             answer = last_message.content
-        if is_coding_like(self.session.harness):
-            if pending := await verify_coding_task(self):
-                return pending
-            await self.executions.report_checkpoint(self.claim)
-            answer = await self._coding_report(answer)
-        elif self.session.harness != "general":
-            answer = parse_report(answer)
+        if pending := await verify_coding_task(self):
+            return pending
+        await self.executions.report_checkpoint(self.claim)
+        answer = await self._coding_report(answer)
         gate = await self.stop_gate.evaluate(self, None, answer=answer)
         if not gate.ok:
             self.runtime_state.stop_gate_rejections += 1

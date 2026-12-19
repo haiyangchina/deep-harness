@@ -7,7 +7,6 @@ import secrets
 import sys
 from pathlib import Path
 
-from deep_harness.application.capabilities import HARNESSES
 from deep_harness.application.config import (
     load_execution_settings,
     load_model_settings,
@@ -44,10 +43,6 @@ def parser():
     chat.add_argument("--session", help="Continue an existing session")
     chat.add_argument("--focus", type=Path, help="Active editor file within the workspace")
     chat.add_argument("--focus-line", type=int, help="One-based active editor line")
-    chat.add_argument(
-        "--harness", choices=list(HARNESSES),
-        help="Deprecated: all sessions use one unified harness; kept as a compatibility alias.",
-    )
     chat.add_argument("--workspace-mode", choices=["auto", "worktree", "copy", "in_place"])
     chat.add_argument("--verify-command")
     chat.add_argument("--permission-mode", choices=["ask", "auto", "full"])
@@ -75,10 +70,6 @@ def parser():
     chat.add_argument("--submission-id", help="Stable ID for safe submission retries")
     repl = commands.add_parser("repl")
     repl.add_argument("--session")
-    repl.add_argument(
-        "--harness", choices=list(HARNESSES),
-        help="Deprecated: all sessions use one unified harness; kept as a compatibility alias.",
-    )
     repl.add_argument("--workspace-mode", choices=["auto", "worktree", "copy", "in_place"])
     repl.add_argument("--verify-command")
     repl.add_argument("--permission-mode", choices=["ask", "auto", "full"])

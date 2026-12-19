@@ -134,7 +134,7 @@ async def test_coding_search_prefers_native_tool(tmp_path, request_text, shell_a
     host = ProjectHost(tmp_path / "state", project, lambda _: LangChainModel(model))
     try:
         app = await host.application("default")
-        session = await app.create_session("create", "Coding", engine="deep", harness="coding")
+        session = await app.create_session("create", "Coding", engine="deep")
         admission = await app.submit(session.id, "search", request_text)
         await app.wait_idle()
         done = await app.store.get_admission(admission.id, session.id)
@@ -175,7 +175,7 @@ async def test_coding_recovers_from_listing_timeout_and_summarizes_with_evidence
     )
     try:
         app = await host.application("default")
-        session = await app.create_session("create", "Coding", engine="deep", harness="coding")
+        session = await app.create_session("create", "Coding", engine="deep")
         admission = await app.submit(session.id, "summary", "总结项目")
         await app.wait_idle()
         saved = await app.store.get_admission(admission.id, session.id)
@@ -250,7 +250,7 @@ async def test_same_coding_session_summarizes_then_edits_and_verifies(tmp_path):
     )
     try:
         app = await host.application("default")
-        session = await app.create_session("create", "Coding", engine="deep", harness="coding")
+        session = await app.create_session("create", "Coding", engine="deep")
         first = await app.submit(session.id, "summary", "总结项目")
         await app.wait_idle()
         saved = await app.store.get_admission(first.id, session.id)
@@ -305,7 +305,7 @@ async def test_summary_timeout_retains_facts_and_retries_without_tools(tmp_path,
     )
     try:
         app = await host.application("default")
-        session = await app.create_session("create", "Coding", engine="deep", harness="coding")
+        session = await app.create_session("create", "Coding", engine="deep")
         admission = await app.submit(session.id, "summary", "总结项目")
         await app.wait_idle()
         stopped = await app.store.get_admission(admission.id, session.id)

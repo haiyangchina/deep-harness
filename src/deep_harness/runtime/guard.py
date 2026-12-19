@@ -1,6 +1,6 @@
 """HarnessGuardMiddleware: the single contract guard for the unified kernel.
 
-This middleware is the one place where the four harness contracts are enforced
+This middleware is the one place where the four guard contracts are enforced
 around model calls:
 
 1. approval persistence -- tool interrupts are translated by approval_checkpoint
@@ -22,7 +22,7 @@ from langsmith import tracing_context
 from deep_harness.application.tools import LOCAL_READS
 from deep_harness.application.web_tools import WEB_TOOL_NAMES
 from deep_harness.domain.identity import fingerprint
-from deep_harness.domain.models import DomainError, is_coding_like
+from deep_harness.domain.models import DomainError
 from deep_harness.runtime.approval_checkpoint import pause_at_boundary
 from deep_harness.runtime.context import record_projection
 from deep_harness.runtime.images import image_content, included_ids
@@ -347,7 +347,7 @@ class HarnessGuardMiddleware(AgentMiddleware):
             )
             return ModelResponse(result=[answer])
         original_tools = request.tools
-        coding = is_coding_like(owner.session.harness) and not owner.delegation_id
+        coding = not owner.delegation_id
         deliverable = deliverable_turn(request.messages)
         focused = focused_coding_turn(request.messages, owner.session, coding)
         if focused:

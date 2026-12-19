@@ -70,7 +70,10 @@ async def test_four_tools_complete_approved_coding_cycle(tmp_path, engine):
             await app.wait_idle()
         done = await app.store.get_admission(admission.id, session.id)
         assert done.status == "completed"
-        results = [json.loads(value) for value in json.loads(done.result)]
+        if engine == "deep":
+            results = [json.loads(value) for value in json.loads(json.loads(done.result)["summary"])]
+        else:
+            results = [json.loads(value) for value in json.loads(done.result)]
         assert results[1]["content"] == "hello\r\n"
         assert results[3]["exit_code"] == 0
         assert "shell-ok" in results[3]["stdout"]
@@ -285,7 +288,7 @@ async def test_all_harnesses_can_acquire_mutating_primitives(tmp_path, tool):
     try:
         app = await host.application("one")
         session = await app.create_session(
-            "create", "analysis", (tool,), engine="deep", harness="unified"
+            "create", "analysis", (tool,), engine="deep"
         )
         assert session.tools == (tool,)
     finally:

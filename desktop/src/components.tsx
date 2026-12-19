@@ -133,7 +133,6 @@ function CapabilityCard({ cap }: { cap: CapabilitySpec }) {
 
 interface CreateRequest {
   request_id: string
-  harness: string
   tools?: string[]
   extensions?: string[]
   permission_mode: PermissionMode
@@ -152,8 +151,7 @@ export function CreateSession({ close }: { close: () => void }) {
     const raw = localStorage.getItem(storageKey('create'))
     return raw ? JSON.parse(raw) : null
   })
-  // A single harness: all tools are granted; safety is enforced by approval policy.
-  const taskHarness = 'unified'
+  // All tools are granted; safety is enforced by approval policy.
   const [model, setModel] = useState(saved?.model_id ?? catalog?.default_model ?? '')
   const [agent, setAgent] = useState(saved?.agent_id ?? '')
   const [workspaceMode, setWorkspaceMode] = useState(saved?.workspace_mode ?? 'in_place')
@@ -224,13 +222,12 @@ export function CreateSession({ close }: { close: () => void }) {
             onClick={() =>
               void perform(async () => {
                 const request: CreateRequest = saved ?? (catalog ? {
-                  request_id: requestId, harness: taskHarness, permission_mode: 'ask', model_id: model,
+                  request_id: requestId, permission_mode: 'ask', model_id: model,
                   ...(agent ? { agent_id: agent } : {}),
                   ...(sandbox && verification.trim()
                     ? { verification_command: verification.trim() } : {})
                 } : {
                   request_id: requestId,
-                  harness: taskHarness,
                   permission_mode: permissionMode,
                   workspace_mode: workspaceMode,
                   ...(verification.trim() ? { verification_command: verification.trim() } : {})
@@ -325,7 +322,7 @@ export function Capabilities() {
           ))}
           <h2>策略边界</h2>
           <p className="muted small">
-            批准模式、工作区与敏感路径、research / research_web 只读契约、冻结快照与上下文预算恒定生效，
+            批准模式、工作区与敏感路径、只读契约、冻结快照与上下文预算恒定生效，
             不受能力清单影响。全访问模式不会授予未启用的扩展能力。
           </p>
           {manifest.hard_boundaries?.map(boundary => (

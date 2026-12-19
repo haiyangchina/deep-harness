@@ -77,7 +77,6 @@ async def test_failed_coding_report_keeps_changes_and_restart_only_finalizes(tmp
             "Use tools",
             ("write", "terminal"),
             engine="deep",
-            harness="coding",
             permission_mode="full",
             full_access_acknowledged=True,
         )
@@ -280,7 +279,7 @@ async def test_coding_diff_includes_shell_and_binds_verification_to_worktree(
     try:
         app = await host.application("one")
         session = await app.create_session(
-            "create", "Code", engine="deep", harness="coding",
+            "create", "Code", engine="deep",
             permission_mode="full", full_access_acknowledged=True,
         )
         admission = await app.submit(session.id, "run", "Make the change")
@@ -334,7 +333,7 @@ async def test_coding_markdown_answer_preserves_read_receipts_without_repair(tmp
     try:
         app = await host.application("one")
         session = await app.create_session(
-            "create", "Use tools", ("read",), engine="deep", harness="coding",
+            "create", "Use tools", ("read",), engine="deep",
         )
         admission = await app.submit(session.id, "read", "Explain the application entry")
         await app.wait_idle()
@@ -396,7 +395,7 @@ async def test_architecture_request_reads_after_listing_and_keeps_markdown_answe
     try:
         app = await host.application("one")
         session = await app.create_session(
-            "create", "Architecture analysis", engine="deep", harness="coding",
+            "create", "Architecture analysis", engine="deep",
         )
         admission = await app.submit(session.id, "arch", "全面分析项目，绘制出项目的架构图")
         await app.wait_idle()
@@ -442,7 +441,7 @@ async def test_truncated_markdown_answer_is_kept_and_flagged(tmp_path):
     try:
         app = await host.application("one")
         session = await app.create_session(
-            "create", "Architecture analysis", engine="deep", harness="coding",
+            "create", "Architecture analysis", engine="deep",
         )
         admission = await app.submit(session.id, "arch", "全面分析项目，绘制出项目的架构图")
         await app.wait_idle()

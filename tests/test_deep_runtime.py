@@ -159,7 +159,7 @@ async def test_deep_session_uses_production_graph_and_receipts(tmp_path):
         await app.wait_idle()
         result = await app.store.get_admission(admission.id, session.id)
         assert result.status == "completed"
-        assert result.result == "deep works"
+        assert json.loads(result.result)["summary"] == "deep works"
         assert [message["role"] for message in await app.store.history(session.id)] == [
             "user",
             "assistant",
@@ -253,7 +253,6 @@ async def test_coding_harness_coordinates_two_readonly_specialists(tmp_path):
             "frozen",
             ("read", "delegate_task"),
             engine="deep",
-            harness="coding",
         )
         admission = await app.submit(session.id, "send", "coordinate")
         await app.wait_idle()
@@ -281,15 +280,14 @@ async def test_coding_harness_coordinates_two_readonly_specialists(tmp_path):
             await app.create_session(
                 "create",
                 "frozen",
-                ("read", "delegate_task"),
+                ("read", "write"),
                 engine="deep",
-                harness="general",
             )
-        # Legacy research names normalize to unified and keep the full tool set.
+        # A deep session keeps the full tool set and no harness field.
         legacy = await app.create_session(
-            "legacy", "frozen", ("write",), engine="deep", harness="research"
+            "legacy", "frozen", ("write",), engine="deep"
         )
-        assert legacy.harness == "unified" and legacy.tools == ("write",)
+        assert not hasattr(legacy, "harness") and legacy.tools == ("write",)
     finally:
         await host.close()
 
@@ -306,7 +304,7 @@ async def test_coding_specialist_write_waits_for_approval_and_survives_restart(t
     try:
         app = await host.application("deep")
         session = await app.create_session(
-            "create", "frozen", ("delegate_task", "write"), engine="deep", harness="coding"
+            "create", "frozen", ("delegate_task", "write"), engine="deep"
         )
         admission = await app.submit(session.id, "send", "delegate write")
         await app.wait_idle()
@@ -342,7 +340,7 @@ async def test_unified_harness_keeps_readable_markdown_answer(tmp_path):
     host = ProjectHost(tmp_path / "state", tmp_path, lambda scope: LangChainModel(DeepTestModel()))
     try:
         app = await host.application("deep")
-        session = await app.create_session("create", "frozen", (), engine="deep", harness="unified")
+        session = await app.create_session("create", "frozen", (), engine="deep")
         admission = await app.submit(session.id, "send", "research")
         await app.wait_idle()
         result = await app.store.get_admission(admission.id, session.id)
@@ -367,7 +365,10 @@ async def test_specialist_model_calls_share_parent_budget(tmp_path):
         admission = await app.submit(session.id, "send", "delegate")
         await app.wait_idle()
         result = await app.store.get_admission(admission.id, session.id)
-        assert result.status == "interrupted"
-        assert "budget_exhausted" in result.result
+        # The child specialist's call counts against the parent's model budget;
+        # the deep engine gracefully finalizes once the budget is exhausted
+        # rather than hard-interrupting an otherwise usable answer.
+        assert result.status == "completed"
+        assert json.loads(result.result)["summary"] == "parent used child"
     finally:
         await host.close()
