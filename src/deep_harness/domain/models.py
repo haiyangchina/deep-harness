@@ -48,6 +48,8 @@ class Session:
     engine: Engine
     permission_mode: PermissionMode = "ask"
     permission_revision: int = 0
+    created_at: float = 0.0
+    updated_at: float = 0.0
 
 
 @dataclass(frozen=True)

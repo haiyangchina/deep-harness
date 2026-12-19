@@ -241,3 +241,22 @@ async def test_repl_handles_invalid_approval_and_continues_same_session(
         assert len(await app.store.history(session.id)) == 2
     finally:
         await host.close()
+
+
+async def test_session_timestamps_record_creation_and_activity(tmp_path):
+    host = ProjectHost(tmp_path / "state", tmp_path)
+    try:
+        app = await host.application("default")
+        session = await app.create_session("create", "Frozen")
+        assert session.created_at > 0
+        assert session.updated_at == session.created_at
+        # A new session is persisted and surfaced through status/list snapshots.
+        status = await app.store.session_status(session.id, "operator")
+        assert status["session"].created_at == session.created_at
+        stored = await app.store.get_session(session.id, "operator")
+        assert stored.created_at == session.created_at
+        await app.submit(session.id, "send", "hello")
+        after = await app.store.get_session(session.id, "operator")
+        assert after.updated_at >= after.created_at
+    finally:
+        await host.close()

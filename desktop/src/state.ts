@@ -70,6 +70,14 @@ export function storageKey(kind: string, session = '') {
   return JSON.stringify(['deep-harness', settings?.stateDir, settings?.workspace, settings?.profile, kind, session])
 }
 
+// Format an epoch-seconds timestamp as month-day hour:minute (local time).
+export const shortTime = (value?: number): string => {
+  if (!value || value <= 0) return '—'
+  const date = new Date(value * 1000)
+  const pad = (part: number) => String(part).padStart(2, '0')
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
 async function sessionPage(cursor: string) {
   return workspaceApi<{ sessions: Session[]; next_cursor: string | null }>(
     `/sessions?limit=100&after=${encodeURIComponent(cursor)}`

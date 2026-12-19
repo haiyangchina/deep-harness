@@ -13,7 +13,7 @@ from deep_harness.infrastructure.migrations import (
     run_migrations,
 )
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 HOT_INDEXES = (
     "events(session_id, seq)",
     "model_receipts(admission_id)",
@@ -80,11 +80,11 @@ async def create_schema(conn):
 
 
 async def initialize_database(engine, *, migrations=None, backup_dir: Path | None = None):
-    """Create a fresh v13 schema, validate a current one, or migrate forward.
+    """Create a fresh v14 schema, validate a current one, or migrate forward.
 
-    Clean cut: any existing directory at schema 1..12 (including v12) is
+    Clean cut: any existing directory at schema 1..13 (including v13) is
     rejected without modifying a single byte. The migration framework is used
-    only from v13 onward; the current registry is empty.
+    only from v14 onward; the current registry is empty.
     """
     migrations = MIGRATIONS if migrations is None else migrations
     async with engine.connect() as conn:
@@ -111,10 +111,10 @@ async def initialize_database(engine, *, migrations=None, backup_dir: Path | Non
                 await conn.commit()
                 return
             if version != 0:
-                # v1..v12 (including the previous v12 baseline): clean cut.
+                # v1..v13 (including the previous v13 baseline): clean cut.
                 raise DomainError(
                     "schema_unsupported",
-                    "Clean-cut release requires a new state directory (schema v13).",
+                    "Clean-cut release requires a new state directory (schema v14).",
                 )
             if tables:
                 raise DomainError(

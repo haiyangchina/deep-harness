@@ -1,5 +1,7 @@
 """Business schema, separate from graph checkpoints."""
 
+import time
+
 from sqlalchemy import (
     JSON,
     CheckConstraint,
@@ -35,6 +37,8 @@ sessions = Table(
     Column("engine", String, nullable=False),
     Column("permission_mode", String, nullable=False, default="ask"),
     Column("permission_revision", Integer, nullable=False, default=0),
+    Column("created_at", Float, nullable=False, default=time.time),
+    Column("updated_at", Float, nullable=False, default=time.time),
     UniqueConstraint("profile_id", "principal", "request_id"),
 )
 admissions = Table(

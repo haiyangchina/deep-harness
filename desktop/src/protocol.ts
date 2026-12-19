@@ -35,6 +35,9 @@ export interface ApiRequest {
 }
 export interface DesktopBridge {
   info(): Promise<RuntimeInfo>
+  windowState?(): Promise<{ maximized: boolean }>
+  windowAction?(action: 'minimize' | 'maximize' | 'close'): Promise<void>
+  onWindowState?(listener: (state: { maximized: boolean }) => void): void
   start(settings: Settings): Promise<RuntimeInfo>
   stop(): Promise<RuntimeInfo>
   openProject(id: string | null): Promise<RuntimeInfo>
@@ -92,6 +95,8 @@ export interface Session {
   tools: string[]
   permission_mode: PermissionMode
   permission_revision?: number
+  created_at?: number
+  updated_at?: number
 }
 export type PermissionMode = 'ask' | 'auto' | 'full'
 export interface CapabilitySpec {

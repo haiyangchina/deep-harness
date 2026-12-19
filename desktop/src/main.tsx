@@ -20,12 +20,13 @@ import {
   resetView,
   report,
   resourcePath,
+  shortTime,
   storageKey,
   workspaceApi
 } from './state'
 import { downloadResource, HttpError, imageResource, newRequestId } from './workspace-api'
 import { AddProject } from './projects'
-import { SessionList, sessionTitle } from './session-list'
+import { SessionList } from './session-list'
 import type { Admission, Deliverable, Message, RunEffect } from './protocol'
 import { initialDock, openArtifactTab, openBrowserTab, restoreDock, setDockWidth, type DockState } from './dock'
 import { DockPanel } from './dock-panel'
@@ -562,15 +563,31 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
     <div className="workspace" style={{ gridTemplateColumns: `minmax(0, 1fr) ${dock.width}px` }}>
       <main className="chat">
         <header className="chat-header">
-          <div>
+          <div className="chat-header-main">
             <span className="eyebrow">WORKSPACE</span>
-            <p>{status?.session ? sessionTitle(status.session)
-              : sessionId ? `会话 ${sessionId.slice(0, 10)}` : '开始新的工作'}</p>
+            {status?.session ? (
+              <>
+                <span className="meta-sep">·</span>
+                <span className="chat-header-meta">
+                  <span>{runtime.projects?.find(p => p.id === runtime.projectId)?.name ?? '默认项目'}</span>
+                  <span className="meta-sep">·</span>
+                  <span title={status.session.id}>ID {status.session.id.slice(0, 8)}</span>
+                  <span className="meta-sep">·</span>
+                  <span>创建 {shortTime(status.session.created_at)}</span>
+                  <span className="meta-sep">·</span>
+                  <span>更新 {shortTime(status.session.updated_at)}</span>
+                </span>
+              </>
+            ) : (
+              <span className="chat-header-meta">{sessionId ? `会话 ${sessionId.slice(0, 10)}` : '开始新的工作'}</span>
+            )}
           </div>
-          <span className="chip">
-            {status?.session.engine === 'deep' ? 'Deep' : status?.session.engine === 'standard' ? 'Standard' : 'Ollama'}
-          </span>
-          {sessionId && <HistorySearch key={sessionId} sessionId={sessionId} />}
+          <div className="chat-header-tools">
+            <span className="chip">
+              {status?.session.engine === 'deep' ? 'Deep' : status?.session.engine === 'standard' ? 'Standard' : 'Ollama'}
+            </span>
+            {sessionId && <HistorySearch key={sessionId} sessionId={sessionId} />}
+          </div>
         </header>
         <div
           className="transcript"
@@ -667,7 +684,7 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
           )}
           {taskReport && (
             <article className="message assistant">
-              <div className="message-role">编码执行结果</div>
+              <div className="message-role">deep-research 执行结果</div>
               <div className="message-content">
                 <ReportBody body={taskReport} />
                 {taskReport.execution_evidence.verification && (
@@ -871,6 +888,156 @@ function FolderIcon({ open }: { open: boolean }) {
   </svg>
 }
 
+type ThemeMode = 'light' | 'dark'
+type SideLayout = { left: boolean; right: boolean }
+
+function readThemeMode(): ThemeMode {
+  try {
+    return localStorage.getItem('dh-theme-v2') === 'dark' ? 'dark' : 'light'
+  } catch {
+    return 'light'
+  }
+}
+
+function readSideLayout(): SideLayout {
+  try {
+    const raw = JSON.parse(localStorage.getItem('dh-layout-v2') || '{}') as Partial<SideLayout>
+    return { left: Boolean(raw.left), right: Boolean(raw.right) }
+  } catch {
+    return { left: false, right: false }
+  }
+}
+
+const menuCheck = <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
+  strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg>
+
+function Topbar({ theme, setTheme, layout, toggleSide }: {
+  theme: ThemeMode
+  setTheme: (theme: ThemeMode) => void
+  layout: SideLayout
+  toggleSide: (side: keyof SideLayout) => void
+}) {
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [maximized, setMaximized] = useState(false)
+  const menuWrap = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const bridge = window.deepHarness
+    if (!bridge?.windowState || !bridge.onWindowState) return
+    void bridge.windowState().then(state => setMaximized(Boolean(state.maximized))).catch(() => undefined)
+    bridge.onWindowState(state => setMaximized(Boolean(state.maximized)))
+  }, [])
+
+  const windowAction = (action: 'minimize' | 'maximize' | 'close') => {
+    void window.deepHarness?.windowAction?.(action).catch(() => undefined)
+    setMenuOpen(false)
+  }
+
+  useEffect(() => {
+    if (!menuOpen) return
+    const onPointerDown = (event: PointerEvent) => {
+      if (menuWrap.current && !menuWrap.current.contains(event.target as Node)) setMenuOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenuOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [menuOpen])
+
+  const themeItem = (value: ThemeMode, label: string) => (
+    <button type="button" role="menuitemradio" aria-checked={theme === value}
+      className={`menu-item${theme === value ? ' selected' : ''}`}
+      onClick={() => { setTheme(value); setMenuOpen(false) }}>
+      <span className="menu-check">{theme === value && menuCheck}</span>{label}
+    </button>
+  )
+  const layoutItem = (side: keyof SideLayout) => {
+    const label = `${layout[side] ? '显示' : '隐藏'}${side === 'left' ? '左侧栏' : '右侧栏'}`
+    return (
+      <button type="button" role="menuitemcheckbox" aria-checked={layout[side]}
+        className={`menu-item${layout[side] ? ' selected' : ''}`}
+        onClick={() => { toggleSide(side); setMenuOpen(false) }}>
+        <span className="menu-check">{layout[side] && menuCheck}</span>{label}
+      </button>
+    )
+  }
+
+  return (
+    <header className="topbar">
+      <span className="topbar-mark" aria-hidden="true">D</span>
+      <span className="topbar-name">deep-harness</span>
+      <span className="topbar-divider" aria-hidden="true" />
+      <div className="topbar-menus">
+        <button type="button" className="topbar-menu">编辑(E)</button>
+        <div className="menu-wrap" ref={menuWrap}>
+          <button type="button" className={`topbar-menu${menuOpen ? ' open' : ''}`}
+            aria-haspopup="menu" aria-expanded={menuOpen}
+            onClick={() => setMenuOpen(open => !open)}>窗口(W)</button>
+          {menuOpen && (
+            <div className="window-menu" role="menu">
+              <div className="menu-label">主题</div>
+              {themeItem('light', '亮色')}
+              {themeItem('dark', '深色')}
+              <div className="menu-sep" />
+              <div className="menu-label">布局</div>
+              {layoutItem('left')}
+              {layoutItem('right')}
+              <div className="menu-hint">点击空白处或按 Esc 关闭菜单</div>
+            </div>
+          )}
+        </div>
+        <button type="button" className="topbar-menu">帮助(H)</button>
+        <button type="button" className="topbar-menu">关于(A)</button>
+      </div>
+      <span className="topbar-spacer" />
+      <button type="button" className={`side-toggle${layout.left ? ' active' : ''}`}
+        title={`${layout.left ? '显示' : '隐藏'}左侧栏`}
+        aria-label={`${layout.left ? '显示' : '隐藏'}左侧栏`} aria-pressed={layout.left}
+        onClick={() => toggleSide('left')}>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
+          strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9 4v16" />
+        </svg>
+      </button>
+      <button type="button" className={`side-toggle${layout.right ? ' active' : ''}`}
+        title={`${layout.right ? '显示' : '隐藏'}右侧栏`}
+        aria-label={`${layout.right ? '显示' : '隐藏'}右侧栏`} aria-pressed={layout.right}
+        onClick={() => toggleSide('right')}>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
+          strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="3" /><path d="M15 4v16" />
+        </svg>
+      </button>
+      <span className="window-controls" role="group" aria-label="窗口控制">
+        <button type="button" className="window-control" title="最小化" aria-label="最小化"
+          onClick={() => windowAction('minimize')}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"
+            strokeLinecap="round" aria-hidden="true"><path d="M5 12h14" /></svg>
+        </button>
+        <button type="button" className="window-control" title={maximized ? '还原' : '最大化'}
+          aria-label={maximized ? '还原' : '最大化'} onClick={() => windowAction('maximize')}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"
+            strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            {maximized
+              ? <><rect x="7" y="7" width="11" height="11" rx="1" /><path d="M5 17V6a1 1 0 0 1 1-1h11" /></>
+              : <rect x="5" y="5" width="14" height="14" rx="1" />}
+          </svg>
+        </button>
+        <button type="button" className="window-control close" title="关闭" aria-label="关闭"
+          onClick={() => windowAction('close')}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"
+            strokeLinecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+        </button>
+      </span>
+    </header>
+  )
+}
+
 function App() {
   const runtime = useStore($runtime)
   const busy = useStore($busy)
@@ -881,6 +1048,18 @@ function App() {
   const [mobileNav, setMobileNav] = useState(false)
   const [projectsOpen, setProjectsOpen] = useState(true)
   const [projectSessionsOpen, setProjectSessionsOpen] = useState(true)
+  const [theme, setThemeState] = useState<ThemeMode>(readThemeMode)
+  const [layout, setLayout] = useState<SideLayout>(readSideLayout)
+  const setTheme = (next: ThemeMode) => {
+    setThemeState(next)
+    document.documentElement.dataset.theme = next
+    try { localStorage.setItem('dh-theme-v2', next) } catch { /* storage is optional */ }
+  }
+  const toggleSide = (side: keyof SideLayout) => {
+    const next = { ...layout, [side]: !layout[side] }
+    setLayout(next)
+    try { localStorage.setItem('dh-layout-v2', JSON.stringify(next)) } catch { /* storage is optional */ }
+  }
   const selectProject = (id: string | null) => void perform(async () => {
     if (id === null && !window.deepHarness) {
       setAddingProject(true)
@@ -928,17 +1107,11 @@ function App() {
   const manageKnowledge = !runtime.catalog ||
     runtime.catalog.workspaces.find(row => row.id === runtime.projectId)?.manage_knowledge
   return (
-    <div className={`app${mobileNav ? ' mobile-nav-open' : ''}`}>
+    <div className={`app${mobileNav ? ' mobile-nav-open' : ''}${layout.left ? ' left-hidden' : ''}${layout.right ? ' right-hidden' : ''}`}>
+      <Topbar theme={theme} setTheme={setTheme} layout={layout} toggleSide={toggleSide} />
       <button type="button" className="mobile-nav-toggle" aria-expanded={mobileNav}
         onClick={() => setMobileNav(open => !open)}>{mobileNav ? '关闭导航' : '项目和历史'}</button>
       <aside className="sidebar">
-        <div className="brand">
-          <span>D✦</span>
-          <div>
-            deep-<b>harness</b>
-            <small>AGENT WORKSPACE</small>
-          </div>
-        </div>
         <button className="new-task" disabled={!ready} onClick={() => {
           setProjectsOpen(true); setProjectSessionsOpen(true); setMobileNav(false); setCreating(true)
         }}>
@@ -1007,6 +1180,19 @@ function App() {
             {ready ? (runtime.catalog ? '服务器已连接' : '本机 Agent 已连接') : '等待配置'}
             <small>v{__APP_VERSION__} · 独立开发版</small>
           </div>
+          <div className="user-card">
+            <span className="user-avatar" aria-hidden="true">
+              <svg viewBox="0 0 30 30"><rect width="30" height="30" fill="#6f8fb2" /><path d="M0 22 8 13l6 6 5-4 11 10v5H0z" fill="#d9e6ef" /><circle cx="22" cy="8" r="4" fill="#f4f8fb" /></svg>
+            </span>
+            <span className="user-meta"><strong>Serendipity</strong><small>已登录</small></span>
+            <button type="button" className="user-bell" aria-label="通知" title="通知">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"
+                strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" />
+                <path d="M13.7 21a2 2 0 0 1-3.4 0" />
+              </svg>
+            </button>
+          </div>
         </div>
       </aside>
       <div className="main-area">
@@ -1055,4 +1241,5 @@ function App() {
   )
 }
 
+document.documentElement.dataset.theme = readThemeMode()
 createRoot(document.getElementById('root')!).render(<App />)

@@ -76,7 +76,8 @@ async function boot() {
     height: 920,
     minWidth: 960,
     minHeight: 680,
-    backgroundColor: '#101317',
+    frame: false,
+    backgroundColor: '#ffffff',
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -225,9 +226,22 @@ async function boot() {
     }
     browserViews.clear()
   })
+  const emitWindowState = () => {
+    if (!window.isDestroyed() && !window.webContents.isDestroyed())
+      window.webContents.send('deep-harness:window-state', { maximized: window.isMaximized() })
+  }
+  window.on('maximize', emitWindowState)
+  window.on('unmaximize', emitWindowState)
   const info = () => ({ ready: runtime.ready, settings, error: runtime.error, projects, projectId })
   const handlers: Record<string, (value: any) => unknown> = {
     info,
+    'window-state': () => ({ maximized: window.isMaximized() }),
+    'window-action': value => {
+      if (value === 'minimize') window.minimize()
+      else if (value === 'maximize') window.isMaximized() ? window.unmaximize() : window.maximize()
+      else if (value === 'close') window.close()
+      else throw new Error('Unsupported window action')
+    },
     request: value => runtime.request(value),
     'open-link': value => {
       const href = webLink(value)

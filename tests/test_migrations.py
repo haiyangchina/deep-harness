@@ -1,4 +1,4 @@
-"""Schema 13 baseline, clean-cut rejection and forward migration framework."""
+"""Schema 14 baseline, clean-cut rejection and forward migration framework."""
 
 import asyncio
 import sqlite3
@@ -23,7 +23,7 @@ def _engine(path: Path):
     return create_async_engine(f"sqlite+aiosqlite:///{path}")
 
 
-async def test_fresh_database_creates_v13_baseline_with_new_tables(tmp_path):
+async def test_fresh_database_creates_v14_baseline_with_new_tables(tmp_path):
     store = BusinessStore(tmp_path, "profile")
     try:
         await store.open()
@@ -46,12 +46,12 @@ async def test_fresh_database_creates_v13_baseline_with_new_tables(tmp_path):
             row = conn.execute(
                 "SELECT version, checksum FROM schema_migrations"
             ).fetchone()
-            assert row == (BASELINE_VERSION, "baseline-v13")
+            assert row == (BASELINE_VERSION, "baseline-v14")
     finally:
         await store.close()
 
 
-@pytest.mark.parametrize("version", [1, 12])
+@pytest.mark.parametrize("version", [1, 13])
 async def test_old_schema_directories_are_rejected_without_modifying_bytes(tmp_path, version):
     path = tmp_path / "business.db"
     with closing(sqlite3.connect(path)) as conn:
@@ -83,13 +83,13 @@ async def test_future_schema_version_is_rejected(tmp_path):
         await engine.dispose()
 
 
-async def test_forward_migration_from_v13_creates_audit_and_backup(tmp_path):
+async def test_forward_migration_from_v14_creates_audit_and_backup(tmp_path):
     path = tmp_path / "business.db"
     engine = _engine(path)
     try:
         await initialize_database(engine)
         migration = Migration.build(
-            14,
+            15,
             [
                 "CREATE TABLE extra (id INTEGER PRIMARY KEY, value TEXT)",
                 "CREATE INDEX ix_extra_value ON extra(value)",
@@ -97,17 +97,17 @@ async def test_forward_migration_from_v13_creates_audit_and_backup(tmp_path):
         )
         backup_dir = tmp_path / "backups"
         applied = await migrate_from_current(
-            engine, migrations=(migration,), target_version=14, backup_dir=backup_dir
+            engine, migrations=(migration,), target_version=15, backup_dir=backup_dir
         )
         assert applied[0]["from_version"] == BASELINE_VERSION
-        assert applied[0]["to_version"] == 14
+        assert applied[0]["to_version"] == 15
         assert await asyncio.to_thread(Path(applied[0]["backup"]).is_file)
         with closing(sqlite3.connect(path)) as conn:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 14
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 15
             row = conn.execute(
-                "SELECT version, checksum, backup_path FROM schema_migrations WHERE version=14"
+                "SELECT version, checksum, backup_path FROM schema_migrations WHERE version=15"
             ).fetchone()
-            assert row[0] == 14
+            assert row[0] == 15
             assert row[1] == migration.checksum
             assert row[2] == applied[0]["backup"]
             conn.execute("INSERT INTO extra(value) VALUES ('ok')")
@@ -121,7 +121,7 @@ async def test_failed_forward_migration_rolls_back_single_step(tmp_path):
     try:
         await initialize_database(engine)
         migration = Migration.build(
-            14,
+            15,
             [
                 "CREATE TABLE partial (id INTEGER)",
                 "THIS IS NOT VALID SQL",
@@ -130,7 +130,7 @@ async def test_failed_forward_migration_rolls_back_single_step(tmp_path):
         backup_dir = tmp_path / "backups"
         with pytest.raises(DomainError) as error:
             await migrate_from_current(
-                engine, migrations=(migration,), target_version=14, backup_dir=backup_dir
+                engine, migrations=(migration,), target_version=15, backup_dir=backup_dir
             )
         assert error.value.code == "schema_migration_failed"
         assert list(backup_dir.glob("*.db"))
@@ -145,7 +145,7 @@ async def test_failed_forward_migration_rolls_back_single_step(tmp_path):
             assert "partial" not in tables
             assert (
                 conn.execute(
-                    "SELECT COUNT(*) FROM schema_migrations WHERE version=14"
+                    "SELECT COUNT(*) FROM schema_migrations WHERE version=15"
                 ).fetchone()[0]
                 == 0
             )
@@ -160,7 +160,7 @@ async def test_missing_forward_step_is_reported(tmp_path):
         await initialize_database(engine)
         with pytest.raises(DomainError) as error:
             await migrate_from_current(
-                engine, migrations=(), target_version=14, backup_dir=tmp_path / "backups"
+                engine, migrations=(), target_version=15, backup_dir=tmp_path / "backups"
             )
         assert error.value.code == "schema_migration_unsupported"
     finally:
@@ -168,7 +168,7 @@ async def test_missing_forward_step_is_reported(tmp_path):
 
 
 def test_schema_has_expected_new_tables_defined():
-    assert SCHEMA_VERSION == 13
+    assert SCHEMA_VERSION == 14
     names = (
         "context_heads",
         "context_archives",

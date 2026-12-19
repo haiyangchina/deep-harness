@@ -1,8 +1,8 @@
 """Forward-only schema migration framework for business.db.
 
-The current release is a clean-cut baseline at schema 13: existing directories
-at schema <= 12 are rejected and must be recreated. This framework is kept for
-future versions (v13 -> vN): every migration runs in a single transaction with
+The current release is a clean-cut baseline at schema 14: existing directories
+at schema <= 13 are rejected and must be recreated. This framework is kept for
+future versions (v14 -> vN): every migration runs in a single transaction with
 its ``PRAGMA user_version`` update and audit row, after an online backup.
 """
 
@@ -19,8 +19,8 @@ from pathlib import Path
 
 from deep_harness.domain.models import DomainError
 
-BASELINE_VERSION = 13
-BASELINE_CHECKSUM = "baseline-v13"
+BASELINE_VERSION = 14
+BASELINE_CHECKSUM = "baseline-v14"
 
 
 def _normalize_sql(sql: str) -> str:
@@ -59,7 +59,7 @@ class Migration:
         return cls(to_version=to_version, checksum=migration_checksum(steps), steps=steps)
 
 
-# The clean-cut v13 baseline has no predecessor migration. Future releases add
+# The clean-cut v14 baseline has no predecessor migration. Future releases add
 # entries here, one Migration per new schema version, in ascending order.
 MIGRATIONS: tuple[Migration, ...] = ()
 

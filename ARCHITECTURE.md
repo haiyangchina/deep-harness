@@ -2,7 +2,7 @@
 
 deep-harness 是可在本机及服务器运行的通用 Agent 宿主。CLI、Windows 桌面端和同源浏览器工作台共享 Python 应用服务。一次用户输入进入业务库成为一条 admission，随后才交给运行图。模型生成工具提议，宿主决定工具是否获授权、是否需要批准、能否派发，以及结果是否需要人工对账。
 
-应用版本、业务库 schema 13、会话快照版本 5 和能力清单版本 4 各自演进。
+应用版本、业务库 schema 14、会话快照版本 5 和能力清单版本 4 各自演进。
 
 [Web 接口与业务扩展](IMPLEMENTATION_SPEC.md)和[单实例部署](deploy/README.md)记录服务器 Web、模型配置、Docker 隔离和业务扩展。
 

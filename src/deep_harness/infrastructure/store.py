@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
@@ -280,6 +281,7 @@ class BusinessStore:
                             "idempotency_conflict", "Creation runtime parameters changed"
                         )
                 return self._session(row)
+            now = time.time()
             values = dict(
                 id=str(uuid4()),
                 profile_id=self.profile_id,
@@ -291,6 +293,8 @@ class BusinessStore:
                 engine=engine,
                 permission_mode=permission_mode,
                 permission_revision=0,
+                created_at=now,
+                updated_at=now,
             )
             await conn.execute(insert(s.sessions).values(**values))
             if runtime_snapshot is not None:
@@ -313,6 +317,8 @@ class BusinessStore:
             row["engine"],
             row["permission_mode"],
             row.get("permission_revision", 0),
+            row.get("created_at", 0.0),
+            row.get("updated_at", 0.0),
         )
 
     async def get_session(self, session_id: str, principal: str) -> Session:
@@ -377,6 +383,11 @@ class BusinessStore:
                     raise DomainError("idempotency_conflict", "Submission payload changed")
                 return admission_from(row)
             admission_id = str(uuid4())
+            await conn.execute(
+                s.sessions.update()
+                .where(s.sessions.c.id == session.id)
+                .values(updated_at=time.time())
+            )
             await conn.execute(
                 insert(s.admissions).values(
                     id=admission_id,
