@@ -324,7 +324,12 @@ function ReportBody({ body, showActions = false }: { body: ReportText; showActio
   </div>
 }
 
-function Chat({ newSession, openModelSettings }: { newSession: () => void; openModelSettings: () => void }) {
+function Chat({ newSession, openModelSettings, dockFullscreen, onToggleFullscreen }: {
+  newSession: () => void
+  openModelSettings: () => void
+  dockFullscreen: boolean
+  onToggleFullscreen: () => void
+}) {
   const conversation = useStore($conversation)
   const runtime = useStore($runtime)!
   const server = Boolean(runtime.catalog)
@@ -466,6 +471,9 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
   // interrupted run is a deterministic local stop with no uncertain side effects.
   const uncertain = status?.active_admissions.find(a => ['unknown', 'reconciled'].includes(a.status))
   const interrupted = status?.active_admissions.find(a => a.status === 'interrupted')
+  // A user stop is a clean terminal state: committed work is kept and the next
+  // message is a normal submit that continues from the existing context.
+  const stopped = status?.latest_admission?.status === 'stopped'
   const paused = uncertain || interrupted
   const queuedCount = status?.active_admissions.filter(a => a.status === 'queued').length ?? 0
   const workspaceEvent = latest && conversation?.events.findLast(event =>
@@ -488,7 +496,7 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
     })
   const send = () =>
     void perform(async () => {
-      if (paused || running || status?.pause_requested ||
+      if (paused || running ||
           status?.active_admissions.some(run => run.status === 'job_paused')) return
       if (!sessionId) {
         newSession()
@@ -560,7 +568,8 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
   }, [conversation?.messages.length, deltas])
   const runDeliverables = latest ? deliverables.filter(row => row.run_id === latest.id) : []
   return (
-    <div className="workspace" style={{ gridTemplateColumns: `minmax(0, 1fr) ${dock.width}px` }}>
+    <div className={`workspace${dockFullscreen ? ' dock-fullscreen' : ''}`}
+      style={{ gridTemplateColumns: dockFullscreen ? 'minmax(0, 1fr)' : `minmax(0, 1fr) ${dock.width}px` }}>
       <main className="chat">
         <header className="chat-header">
           <div className="chat-header-main">
@@ -855,6 +864,12 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
               </>}
             </div>
           )}
+          {stopped && !running && !uncertain && !interrupted && (
+            <div className="notice">
+              <strong>本轮任务已停止，已完成步骤已保留。</strong>
+              <p>发送「继续」或补充新的要求，即可基于当前上下文推进。</p>
+            </div>
+          )}
           <div ref={tail} />
         </div>
         {status?.job_id ? (
@@ -873,7 +888,8 @@ function Chat({ newSession, openModelSettings }: { newSession: () => void; openM
         )}
       </main>
       <DockPanel sessionId={sessionId} state={dock} onChange={updateDock}
-        deliverables={deliverables} onAddToConversation={addArtifactRef} />
+        deliverables={deliverables} onAddToConversation={addArtifactRef}
+        fullscreen={dockFullscreen} onToggleFullscreen={onToggleFullscreen} />
     </div>
   )
 }
@@ -1050,6 +1066,7 @@ function App() {
   const [projectSessionsOpen, setProjectSessionsOpen] = useState(true)
   const [theme, setThemeState] = useState<ThemeMode>(readThemeMode)
   const [layout, setLayout] = useState<SideLayout>(readSideLayout)
+  const [dockFullscreen, setDockFullscreen] = useState(false)
   const setTheme = (next: ThemeMode) => {
     setThemeState(next)
     document.documentElement.dataset.theme = next
@@ -1107,7 +1124,7 @@ function App() {
   const manageKnowledge = !runtime.catalog ||
     runtime.catalog.workspaces.find(row => row.id === runtime.projectId)?.manage_knowledge
   return (
-    <div className={`app${mobileNav ? ' mobile-nav-open' : ''}${layout.left ? ' left-hidden' : ''}${layout.right ? ' right-hidden' : ''}`}>
+    <div className={`app${mobileNav ? ' mobile-nav-open' : ''}${layout.left ? ' left-hidden' : ''}${layout.right ? ' right-hidden' : ''}${dockFullscreen ? ' dock-fullscreen' : ''}`}>
       <Topbar theme={theme} setTheme={setTheme} layout={layout} toggleSide={toggleSide} />
       <button type="button" className="mobile-nav-toggle" aria-expanded={mobileNav}
         onClick={() => setMobileNav(open => !open)}>{mobileNav ? '关闭导航' : '项目和历史'}</button>
@@ -1210,7 +1227,8 @@ function App() {
           <Setup key={runtime.projectId || 'setup'} onClose={ready ? () => setPage('chat') : undefined} />
         ) : page === 'chat' ? (
           <Chat key={runtime.projectId} newSession={() => setCreating(true)}
-            openModelSettings={() => runtime.catalog ? setCreating(true) : setPage('settings')} />
+            openModelSettings={() => runtime.catalog ? setCreating(true) : setPage('settings')}
+            dockFullscreen={dockFullscreen} onToggleFullscreen={() => setDockFullscreen(value => !value)} />
         ) : page === 'jobs' ? (
           <LongTasks key={runtime.projectId} openStage={id => {
             setPage('chat')

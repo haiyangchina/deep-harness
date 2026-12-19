@@ -49,7 +49,7 @@ class BundleAction(Request):
 
 
 class TaskControl(Request):
-    action: Literal["pause", "resume"]
+    action: Literal["pause", "resume", "stop"]
 
 
 class DevelopmentCommand(Request):

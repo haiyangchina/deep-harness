@@ -39,18 +39,9 @@ export function TaskComposer({
   const approving = runs.some(run => run.status === 'waiting_approval')
   const resuming = runs.some(run => run.status === 'job_paused')
   const running = executing || approving || resuming || runs.some(run => run.status === 'queued')
-  const pauseRequested = Boolean(status?.pause_requested)
-  const pausing = executing && pauseRequested
-  const controlling = running || pauseRequested
-  const actionLabel = pauseRequested ? (pausing ? '正在暂停' : '继续任务')
-    : executing || resuming ? '执行中' : approving ? '待审批' : '排队中'
-  const buttonHint = pausing ? '等待当前步骤完成'
-    : pauseRequested ? '从暂停处继续任务'
-      : status?.pause_supported ? '在安全边界暂停任务' : actionLabel
-  const togglePause = () => void perform(async () => {
-    await workspaceApi(`/sessions/${sessionId}/task-control`, 'POST', {
-      action: pauseRequested ? 'resume' : 'pause'
-    })
+  const controlling = running
+  const stop = () => void perform(async () => {
+    await workspaceApi(`/sessions/${sessionId}/task-control`, 'POST', { action: 'stop' })
     await refreshConversation()
   })
   const childRunning = conversation?.delegations.some(row => row !== null && typeof row === 'object'
@@ -123,14 +114,13 @@ export function TaskComposer({
               {modelLabel}
             </button>
             {controlling ? (
-              <button type="button" className={`send run-control${approving && !pauseRequested ? ' awaiting' : ''}`}
-                title={buttonHint} aria-label={`${actionLabel}，${buttonHint}`}
-                disabled={busy || pausing || !status?.pause_supported} onClick={togglePause}>
-                <span className={`run-control-icon${!pauseRequested && !approving || pausing ? ' spinning' : ''}`}
-                  aria-hidden="true">
-                  {pauseRequested && !pausing ? '▶' : <span className="run-pause-bars" />}
+              <button type="button" className={`send run-control stop-control${approving ? ' awaiting' : ''}`}
+                title="立即停止当前执行" aria-label="停止执行，立即停止当前执行"
+                disabled={busy || !status?.pause_supported} onClick={stop}>
+                <span className="run-control-icon spinning" aria-hidden="true">
+                  <span className="run-stop-square" />
                 </span>
-                <span>{actionLabel}</span>
+                <span>{busy ? '正在停止' : '停止执行'}</span>
               </button>
             ) : (
               <button type="button" className="primary send"
@@ -143,14 +133,12 @@ export function TaskComposer({
         </div>
       </div>
       <p className="composer-hint">
-        {pausing
-          ? '当前步骤结束后会暂停。'
-          : pauseRequested
-          ? '任务已暂停，可从发送区继续。'
+        {busy && controlling
+          ? '正在停止当前执行。'
           : approving
           ? '工具操作需要审批。'
           : paused
-          ? '当前会话已暂停。请使用上方的恢复入口继续提问。'
+          ? '当前会话已停止或待对账。请查看上方状态。'
           : pending
           ? '上次提交未确认。草稿已保留；手动重试沿用同一 submission_id。'
           : childRunning

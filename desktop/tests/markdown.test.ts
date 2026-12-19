@@ -40,6 +40,19 @@ test('mermaid fences render as diagram cards before client-side rendering', () =
   assert.doesNotMatch(html, /language-mermaid/)
 })
 
+test('svg fences render as svg card skeletons before client-side rendering', () => {
+  const text = [
+    '```svg', '<svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>', '```'
+  ].join('\n')
+  const html = renderToStaticMarkup(createElement(Markdown, { text }))
+  assert.match(html, /class="mermaid-card"/)
+  assert.match(html, /SVG 图表/)
+  assert.match(html, /正在渲染图表/)
+  assert.doesNotMatch(html, /language-svg/)
+  // Sanitization runs client-side, so raw script must not reach the skeleton.
+  assert.doesNotMatch(html, /<script/)
+})
+
 test('only report-shaped JSON becomes a report, including older fenced replies', () => {
   const body = {
     summary: 'Overview with `code`',

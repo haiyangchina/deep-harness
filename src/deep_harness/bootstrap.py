@@ -160,6 +160,10 @@ class ProfileApplication:
         self.mutations: set[asyncio.Task] = set()
         self.active: dict[str, asyncio.Task] = {}
         self.preparing: dict[str, asyncio.Task] = {}
+        # Admission ids cancelled by an explicit operator "stop". Used at the
+        # CancelledError boundary to settle as a clean terminal state instead of
+        # the conservative "unknown" used for involuntary cancellation.
+        self.stopping: set[str] = set()
 
     async def start(self):
         lease = await acquire_lease(self.scope)
@@ -952,8 +956,24 @@ class ProfileApplication:
                     raise
                 result = await runtime.partial_coding_result("execution_wall_limit")
         except asyncio.CancelledError:
-            await self.executions.settle(claim, "unknown", elapsed=clock() - started)
-            await self.delegations.settle_background(session.id, "unknown", None)
+            stopped = claim.admission.id in self.stopping
+            self.stopping.discard(claim.admission.id)
+            status, result = "unknown", "Execution cancelled; outcome is unknown"
+            if stopped:
+                try:
+                    unsafe = await self.receipts.has_dispatched_effects(claim)
+                except Exception:
+                    unsafe = True
+                if not unsafe:
+                    status, result = "stopped", "本轮任务已停止"
+                    try:
+                        await self._persist_partial_message(claim)
+                    except Exception:
+                        logger.warning(
+                            "Could not persist partial message for %s", claim.admission.id
+                        )
+            await self.executions.settle(claim, status, result, elapsed=clock() - started)
+            await self.delegations.settle_background(session.id, status, result)
             raise
         except Exception as exc:
             # Persist a useful category, never provider exception text containing credentials.
@@ -1126,12 +1146,130 @@ class ProfileApplication:
         task = binding["snapshot"].get("coding_task") if binding else None
         if (task or {}).get("owner") or await self.jobs.ledger.owner(session_id) is not None:
             raise DomainError("task_not_found", "Use the owning task to pause this session")
+        if action == "stop":
+            return await self.stop_session(session.id)
         if action is not None:
             async with self.control:
                 self.workspaces.set_pause(session.id, action == "pause")
             if action == "resume":
                 self.schedule(session.id)
         return {"pause_requested": self.workspaces.paused(session.id)}
+
+    async def _persist_partial_message(self, claim):
+        """Persist unfinished stream text as a marked partial assistant message.
+
+        Streamed ``model.delta`` events are durable but provisional; the final
+        assistant message is only committed once the model call completes. When
+        a run is stopped mid-stream there is no committed message, so the next
+        turn would not see what the model already said. This rebuilds that text
+        from the deltas and writes it as a ``host_generated`` partial message.
+
+        Tool calls are not reconstructed: they arrive in the stream ``result``,
+        not in text deltas, so a half-written tool call can never be captured
+        here. A message that was already committed is left untouched.
+        """
+        events = await self.store.event_history(
+            claim.admission.session_id, run_id=claim.admission.id
+        )
+        deltas_by_message: dict[str, list[tuple[int, str]]] = {}
+        for event in events:
+            if event.get("type") != "model.delta":
+                continue
+            payload = event.get("payload") or {}
+            message_id = payload.get("message_id")
+            text = payload.get("text")
+            if not isinstance(message_id, str) or not isinstance(text, str) or not text:
+                continue
+            deltas_by_message.setdefault(message_id, []).append(
+                (int(event.get("seq") or 0), text)
+            )
+        if not deltas_by_message:
+            return
+        committed = {
+            message.get("id") for message in await self.store.history(claim.admission.session_id)
+        }
+        for message_id, parts in deltas_by_message.items():
+            if message_id in committed:
+                continue
+            partial_id = f"{message_id}:partial"
+            if partial_id in committed:
+                continue
+            content = "".join(text for _, text in sorted(parts)).strip()
+            if not content:
+                continue
+            payload = {
+                "id": partial_id,
+                "role": "assistant",
+                "content": content + "\n\n[本轮已停止，回复未完成]",
+                "host_generated": True,
+                "partial": True,
+            }
+            async with self.store.transaction() as conn:
+                await self.store.append_message(conn, claim, payload)
+
+    @mutation
+    async def stop_session(self, session_id):
+        """Stop the current turn like WorkBuddy: terminate in-flight work, keep
+        committed output, and leave the session free for the next message.
+
+        ``stopped`` is deliberately not a blocking state, so a follow-up
+        ``submit()`` is scheduled normally. An outstanding dispatched effect is
+        settled as ``unknown`` at the CancelledError boundary and still requires
+        reconciliation; stop never retries or resumes it.
+        """
+        session = await self.store.get_session(session_id, "operator")
+        async with self.control:
+            self.workspaces.set_pause(session.id, False)
+        status = await self.store.session_status(session_id, "operator")
+        for admission in status["active_admissions"]:
+            admission_id = admission.id
+            if admission.status == "started":
+                self.stopping.add(admission_id)
+                task = self.active.get(admission_id)
+                if task is not None:
+                    task.cancel()
+                    await asyncio.wait(
+                        {task}, timeout=number("lifecycle.cancel_wait_seconds")
+                    )
+                else:
+                    # No live task owns this claim; recover it so the operator
+                    # is not permanently blocked by a stranded "started" row.
+                    self.stopping.discard(admission_id)
+                    await self.executions.recover_stale_active(
+                        set(self.active), session_id=session_id
+                    )
+            elif admission.status in {"queued", "waiting_approval", "job_paused"}:
+                await self.cancel_pending_admission(
+                    session_id, admission_id, terminal="stopped"
+                )
+                await self.finish_sandbox(admission_id)
+        # Stop background child sessions spawned by this session.
+        for delegation in await self.delegations.list(session_id):
+            child = delegation.get("child_session_id")
+            if not child or delegation.get("stop_requested"):
+                continue
+            child_status = await self.store.session_status(child, "operator")
+            for child_admission in child_status["active_admissions"]:
+                if child_admission.status == "started":
+                    child_task = self.active.get(child_admission.id)
+                    if child_task is not None:
+                        self.stopping.add(child_admission.id)
+                        child_task.cancel()
+                        await asyncio.wait(
+                            {child_task}, timeout=number("lifecycle.cancel_wait_seconds")
+                        )
+                elif child_admission.status in {"queued", "waiting_approval"}:
+                    await self.cancel_pending_admission(
+                        child, child_admission.id, terminal="stopped"
+                    )
+            await self.delegations.request_stop(session_id, delegation["id"])
+        # No schedule(): a stopped turn must not run the next queued admission.
+        settled = await self.store.session_status(session_id, "operator")
+        return {
+            "stop_requested": False,
+            "latest_status": settled["latest_admission"].status
+            if settled["latest_admission"] else None,
+        }
 
     @mutation
     async def development_processes(
@@ -1293,8 +1431,10 @@ class ProfileApplication:
             self.schedule(session_id)
         return result
 
-    async def cancel_pending_admission(self, session_id, admission_id):
-        result = await self.executions.cancel_pending(session_id, admission_id)
+    async def cancel_pending_admission(self, session_id, admission_id, *, terminal=None):
+        result = await self.executions.cancel_pending(
+            session_id, admission_id, terminal=terminal
+        )
         preparing = self.preparing.get(admission_id)
         if result.status == "cancelled" and preparing is not None:
             preparing.cancel()

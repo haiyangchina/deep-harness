@@ -113,9 +113,10 @@ _DELIVERABLE_REMINDER = (
     "project-architecture.md) and the complete content; the host stores it under outputs/ "
     "with a timestamped filename. Never overwrite an existing project document such as "
     "ARCHITECTURE.md unless the user explicitly asked to update that file. "
-    "Otherwise answer directly in Markdown. Include at least one fenced ```mermaid diagram "
-    "with valid, balanced syntax when the user asked for architecture or a diagram, cite the "
-    "files you actually read, and mention any saved file's relative path."
+    "Otherwise answer directly in Markdown. Include a diagram in an appropriate format "
+    "(Mermaid for structure/flow, xychart-beta or SVG for data charts, ASCII for quick sketches) "
+    "when the user asked for architecture or a diagram, cite the files you actually read, and "
+    "mention any saved file's relative path."
 )
 
 
@@ -279,9 +280,10 @@ def finalization_instruction(messages, admission_id):
     )
     visual = bool(_DELIVERABLE.search(latest)) if isinstance(latest, str) else False
     diagram = (
-        "The user asked for an architecture, report or diagram: include a fenced ```mermaid "
-        "block in the answer, name the key components and their relationships, and mention any "
-        "saved deliverable's relative path. Do not omit the diagram. "
+        "The user asked for an architecture, report or diagram: include a diagram in an "
+        "appropriate format (Mermaid for structure/flow, xychart-beta or SVG for data charts, "
+        "ASCII for quick sketches), name the key components and their relationships, and mention "
+        "any saved deliverable's relative path. Do not omit the diagram. "
         if visual else ""
     )
     return HumanMessage(

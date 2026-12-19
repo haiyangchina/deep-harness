@@ -16,7 +16,14 @@ class ExecutionLedger:
     def __init__(self, store: BusinessStore):
         self.store = store
 
-    async def cancel_pending(self, session_id, admission_id):
+    async def cancel_pending(self, session_id, admission_id, *, terminal=None):
+        """Cancel a non-running admission.
+
+        ``terminal='stopped'`` is used by an operator stop: it writes the clean
+        non-blocking terminal state so a follow-up message is scheduled, and
+        clears any pending approval wait so a late decision cannot revive it.
+        The default preserves the existing cancel semantics.
+        """
         async with self.store.transaction() as conn:
             row = (
                 (
@@ -38,7 +45,12 @@ class ExecutionLedger:
                 )
             if row["status"] not in {"queued", "waiting_approval", "job_paused"}:
                 return admission_from(row)
-            status = "cancelled" if row["status"] == "queued" else "interrupted"
+            status = terminal or ("cancelled" if row["status"] == "queued" else "interrupted")
+            result = (
+                "本轮任务已停止"
+                if terminal == "stopped"
+                else "Cancelled by operator; use a fork for interrupted conversations"
+            )
             await conn.execute(
                 update(s.admissions)
                 .where(s.admissions.c.id == admission_id)
@@ -46,9 +58,15 @@ class ExecutionLedger:
                     status=status,
                     generation=row["generation"] + 1,
                     owner=None,
-                    result="Cancelled by operator; use a fork for interrupted conversations",
+                    result=result,
                 )
             )
+            if terminal == "stopped":
+                await conn.execute(
+                    delete(s.approval_waits).where(
+                        s.approval_waits.c.admission_id == admission_id
+                    )
+                )
             await self.store.append_event(
                 conn, session_id, f"execution.{status}", {"admission_id": admission_id}
             )

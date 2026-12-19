@@ -128,6 +128,8 @@ h3 {
 }
 .app.left-hidden { grid-template-columns: minmax(0, 1fr); }
 .app.left-hidden .sidebar { display: none !important; }
+.app.dock-fullscreen { grid-template-columns: minmax(0, 1fr); }
+.app.dock-fullscreen .sidebar { display: none !important; }
 .app.right-hidden .workspace { grid-template-columns: minmax(0, 1fr) !important; }
 .app.right-hidden .dock { display: none; }
 
@@ -624,6 +626,9 @@ nav button span {
   animation: run-progress-spin .85s linear infinite;
 }
 .run-pause-bars { width: 5px; height: 6px; border-inline: 1.5px solid currentColor; }
+.run-stop-square { width: 8px; height: 8px; background: currentColor; border-radius: 1px; }
+.run-control.stop-control { color: #f0b4ad; border-color: #6e3d38; background: #3a2422; }
+:where([data-theme="light"]) .run-control.stop-control { color: #a8342a; border-color: #e0b4ae; background: #fbecea; }
 @keyframes run-progress-spin { to { transform: rotate(360deg); } }
 .composer-hint {
   text-align: center;
@@ -1224,18 +1229,44 @@ button.danger:not(:disabled) {
 }
 .dock-resize:hover, body.resizing-dock .dock-resize { background: #4d6547; }
 body.resizing-dock { cursor: col-resize; user-select: none; }
+.workspace.dock-fullscreen { grid-template-columns: minmax(0, 1fr) !important; }
+.workspace.dock-fullscreen > .chat { display: none; }
+.dock.fullscreen { width: 100% !important; }
+.dock.fullscreen .dock-resize { display: none; }
+.dock-tabbar {
+  display: flex;
+  align-items: stretch;
+  min-height: 40px;
+  border-bottom: 1px solid var(--line);
+  background: #151a20;
+  flex-shrink: 0;
+}
 .dock-tabs {
   display: flex;
   align-items: stretch;
   gap: 2px;
-  min-height: 40px;
+  flex: 1;
+  min-width: 0;
   padding: 5px 6px 0;
-  border-bottom: 1px solid var(--line);
-  background: #151a20;
   overflow-x: auto;
   scrollbar-width: none;
-  flex-shrink: 0;
 }
+.dock-tabbar-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 5px 6px 0;
+}
+.dock-window-toggle {
+  border: 0;
+  background: transparent;
+  color: #93a08c;
+  padding: 5px 7px;
+  border-radius: 6px;
+  line-height: 1;
+}
+.dock-window-toggle:hover { background: #252e37; color: var(--accent); }
+.dock-window-toggle svg { width: 14px; height: 14px; display: block; }
 .dock-tab {
   display: inline-flex;
   align-items: center;
@@ -1448,7 +1479,7 @@ body.resizing-dock { cursor: col-resize; user-select: none; }
 .dock-newtab-form input { flex: 1; min-width: 0; font-size: 11px; }
 .dock-newtab-form button { flex-shrink: 0; }
 .dock-newtab-links { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 18px; }
-.dock-newtab-links button { font-size: 10px; background: #1a2129; }
+.dock-newtab-links button { font-size: 10px; }
 
 .mermaid-card {
   margin: .9em 0;
@@ -1612,7 +1643,9 @@ body.resizing-dock { cursor: col-resize; user-select: none; }
 :where([data-theme="light"]) .markdown-table th { background: var(--bg-hover); color: var(--fg); }
 
 /* 右侧 dock：标签栏与交付物区 */
-:where([data-theme="light"]) .dock-tabs { background: var(--bg-title); }
+:where([data-theme="light"]) .dock-tabbar { background: var(--bg-title); }
+:where([data-theme="light"]) .dock-window-toggle { color: var(--fg-3); }
+:where([data-theme="light"]) .dock-window-toggle:hover { background: var(--bg-hover); color: var(--accent); }
 :where([data-theme="light"]) .dock-tab { color: var(--fg-2); }
 :where([data-theme="light"]) .dock-tab-close { color: var(--fg-3); }
 :where([data-theme="light"]) .dock-tab-close:hover { color: #c0392b; background: var(--bg-hover); }

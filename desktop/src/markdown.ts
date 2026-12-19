@@ -3,7 +3,7 @@ import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
 import { webLink } from './web-link.ts'
-import { MermaidDiagram } from './diagram-card.ts'
+import { MermaidDiagram, SvgDiagram } from './diagram-card.ts'
 
 export function Markdown({ text, openLink, onRepair }: {
   text: string
@@ -15,6 +15,10 @@ export function Markdown({ text, openLink, onRepair }: {
       if (/\blanguage-mermaid\b/.test(className ?? '')) {
         const source = String(children).replace(/\n$/, '')
         return createElement(MermaidDiagram, { source, onRepair }) as unknown as React.ReactElement
+      }
+      if (/\blanguage-svg\b/.test(className ?? '')) {
+        const source = String(children).replace(/\n$/, '')
+        return createElement(SvgDiagram, { source }) as unknown as React.ReactElement
       }
       return createElement('code', { className }, children)
     },

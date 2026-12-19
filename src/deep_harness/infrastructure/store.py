@@ -122,6 +122,7 @@ class BusinessStore:
                             "unknown",
                             "interrupted",
                             "reconciled",
+                            "stopped",
                         )
                     ),
                 )
